@@ -1,16 +1,16 @@
-![Catalyst banner](.github/assets/banner.png)
+<img src="resources/icon.png" width="96" height="96" alt="Catalyst logo">
 
 # Catalyst
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-111827.svg)](#installation)
-[![Electron 33](https://img.shields.io/badge/Electron-33-47848F.svg?logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-000000.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
 Catalyst is a desktop manager for Minecraft servers. It helps you create, run, configure, back up, and monitor multiple servers from one Windows app.
 
 ## Highlights
 
-- Manage multiple Vanilla, Paper, Fabric, Forge, and Purpur servers
+- Create Vanilla, Paper, Fabric, or Purpur servers; manage existing servers, including imported Forge servers
 - Download and select the right Java runtime for each Minecraft version
 - Use a built-in live console for server output and commands
 - Search and install plugins from Modrinth
@@ -21,51 +21,57 @@ Catalyst is a desktop manager for Minecraft servers. It helps you create, run, c
 
 ## Installation
 
-Download the latest Windows installer from [GitHub Releases](../../releases).
+Download the latest Windows installer from [GitHub Releases](../../releases/latest).
+Bach Installer enables automatic updates by default; updates install only while
+Catalyst is closed. To check now, go to **Settings → About → Check for updates**.
+If you download an update there, close Catalyst normally to install it after the
+running servers have saved their worlds. Portable copies link to the release page.
 
 | Platform | Status | Format |
 | --- | --- | --- |
 | Windows | Supported | `.exe` installer |
 | Linux | Planned | Not available yet |
 
+### Upgrading from Electron
+
+Close the old Catalyst app before opening the Rust version. The native app uses the
+same Catalyst data folder and reads the existing server registry, server folders,
+backups, and integration settings in place. It also reads and writes Catalyst
+server export ZIPs. On Windows the default folder is `%APPDATA%\Catalyst`.
+
 ## Development
 
-### Requirements
+Install [Rust](https://rustup.rs/) and, on Windows, Visual Studio Build Tools
+with the Desktop development with C++ workload, Windows SDK, and CMake.
+`rust-toolchain.toml` pins Rust 1.100 for GPUI. No Node.js installation is needed.
 
-- [Node.js](https://nodejs.org/) 20 or newer
-- npm, included with Node.js
-- Windows for packaged desktop builds
-
-### Setup
-
-```bash
-npm install
-npm run dev
+```shell
+cargo run --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The dev command starts the Electron app and the renderer dev server.
+To try the app without opening your current servers or settings, pass a fresh folder:
 
-If `npm run dev` fails with `Error: spawn EPERM`, your terminal, antivirus, or sandbox may be blocking Node from starting the esbuild/Electron child process. Run the same command from a normal trusted terminal and allow Node/Electron when Windows or your antivirus asks.
-
-### Build
-
-```bash
-npm run build:win
+```shell
+cargo run --locked -- --data-dir scratch-catalyst-data
 ```
 
-For an unpacked local build:
+### Windows installer
 
-```bash
-npm run build:unpack
+Install [Bach Installer 0.11.5](https://github.com/usebach/bach-installer/releases/tag/v0.11.5)
+and stage the Windows release files:
+
+```powershell
+cargo build --locked --release
+New-Item -ItemType Directory -Force dist/native | Out-Null
+Copy-Item target/release/catalyst.exe, build/catalyst.bach-managed dist/native/
+bach build --strict
 ```
 
-### Checks
-
-```bash
-npm run typecheck
-npm run test:unit
-npm run coverage
-```
+Run **Actions → Release → Run workflow** to bump the version and publish
+`Catalyst-Setup-<version>.exe` and `latest.json` together. Use `dry_run` to
+download the installer and feed as a workflow artifact without publishing.
 
 ## CatalystAnalytics
 
@@ -77,11 +83,10 @@ The plugin exposes a local REST API for dashboard data such as TPS, memory usage
 
 | Area | Tools |
 | --- | --- |
-| Desktop | Electron 33, electron-vite |
-| UI | React 19, Tailwind CSS, shadcn/ui |
-| Language | TypeScript |
-| Charts and visuals | Recharts, Three.js |
-| Testing | Vitest, Testing Library |
+| Desktop UI | GPUI and GPUI Kit |
+| Desktop and server management | Rust |
+| Server analytics plugin | Java (Paper and Purpur) |
+| Windows installer and update feed | [Bach Installer](https://usebach.app) |
 
 ## License
 

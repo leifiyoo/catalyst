@@ -1,0 +1,190 @@
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use crate::App;
+
+pub fn arg(args: &Value, n: usize) -> Result<&str> {
+    args.get(n)
+        .and_then(Value::as_str)
+        .with_context(|| format!("Missing text for argument {}", n + 1))
+}
+
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn read_json(path: &Path) -> Result<Value> {
+    let input = io::BufReader::new(fs::File::open(path)?);
+    serde_json::from_reader(input).with_context(|| format!("Couldn't read {}", path.display()))
+}
+
+pub fn write_json(path: &Path, data: &Value) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("The data file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, data)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Couldn't save {}", path.display()))?;
+    Ok(())
+}
+
+/// Restrict paths from the UI and archives to the server tree. The last component may be new.
+/// Windows-style separators are accepted on every system for compatibility with existing exports.
+pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let relative = relative.replace('\\', "/");
+    let mut current = root.to_path_buf();
+    for component in Path::new(&relative).components() {
+        let Component::Normal(name) = component else {
+            ensure!(
+                component == Component::CurDir,
+                "The path leaves the server folder"
+            );
+            continue;
+        };
+        let name_text = name.to_str().context("The filename is not valid Unicode")?;
+        ensure!(file_name_is_safe(name_text), "The filename is not allowed");
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(
+                        metadata.file_attributes() & 0x400 == 0,
+                        "Linked server paths are not allowed"
+                    );
+                }
+                ensure!(
+                    !metadata.is_symlink(),
+                    "Linked server paths are not allowed"
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(current)
+}
+
+pub(crate) fn file_name_is_safe(name: &str) -> bool {
+    if name.ends_with(['.', ' '])
+        || name.contains([':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(|c| c < ' ')
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+pub fn download(
+    app: &App,
+    url: &str,
+    dest: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    let url = reqwest::Url::parse(url).context("The download URL is invalid")?;
+    ensure!(
+        matches!(url.scheme(), "https" | "http"),
+        "The download URL isn't a web address"
+    );
+    let response = app.http.get(url).timeout(Duration::from_secs(900)).send()?;
+    download_response(response, dest, progress)
+}
+
+pub fn download_response(
+    response: reqwest::blocking::Response,
+    dest: &Path,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    let mut response = response.error_for_status()?;
+    let parent = dest
+        .parent()
+        .context("The download has no destination folder")?;
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let size = response.content_length();
+    let mut written = 0;
+    progress(written, size);
+    loop {
+        let read = response.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        written += read as u64;
+        progress(written, size);
+    }
+    ensure!(
+        size.is_none_or(|size| size == written),
+        "The download ended before it was complete"
+    );
+    file.persist(dest).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_nested_paths_but_rejects_traversal_and_device_aliases() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(
+            safe_path(folder.path(), "world\\region/r.0.0.mca").unwrap(),
+            folder.path().join("world/region/r.0.0.mca")
+        );
+        for path in [
+            "../escape",
+            "/etc/passwd",
+            "C:/Windows",
+            "nested/.. /escape",
+            "nested/CON.txt",
+            "nested/LPT².txt",
+            "world:alternate",
+            "\\\\server\\file",
+        ] {
+            assert!(safe_path(folder.path(), path).is_err(), "{path}");
+        }
+    }
+}

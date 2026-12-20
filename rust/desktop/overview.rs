@@ -1,0 +1,322 @@
+mod view;
+
+use crate::desktop::tray::TrayExt;
+
+use super::{
+    console,
+    design::{self, Palette, column, row, text},
+    run, service,
+};
+use catalyst::App as Services;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    component::{
+        Disableable, WindowExt,
+        button::{Button, ButtonVariants},
+        input::{Input, InputEvent, InputState},
+    },
+    *,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(super) struct Overview {
+    service: Arc<Services>,
+    id: String,
+    record: Value,
+    input: Entity<InputState>,
+    _input: Subscription,
+    logs: Vec<Value>,
+    stats: Value,
+    props: Value,
+    tunnel: Value,
+    disk: Option<u64>,
+    ip: Option<String>,
+    seen: u64,
+    properties: u64,
+    last_sample: Option<Instant>,
+    reading: bool,
+    scroll: ScrollHandle,
+    working: bool,
+    message: Option<(bool, String)>,
+    history: Rc<VecDeque<[Option<f64>; 3]>>,
+    /// Shows the real address for a moment while addresses are hidden.
+    reveal: bool,
+}
+
+impl Overview {
+    pub fn new(
+        service: Arc<Services>,
+        record: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Minecraft command"));
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.send(window, cx);
+            }
+        });
+        let mut this = Self {
+            service,
+            id: text(record, "id").into(),
+            record: record.clone(),
+            input,
+            _input: subscription,
+            logs: Vec::new(),
+            stats: Value::Null,
+            props: Value::Null,
+            tunnel: Value::Null,
+            disk: None,
+            ip: None,
+            seen: 0,
+            properties: u64::MAX,
+            last_sample: None,
+            reading: false,
+            scroll: ScrollHandle::new(),
+            working: false,
+            message: None,
+            history: Default::default(),
+            reveal: false,
+        };
+        run(
+            this.service.clone(),
+            "getLocalIp",
+            json!([]),
+            window,
+            cx,
+            |this, result, _, _| {
+                this.ip = result.ok().and_then(|v| v.as_str().map(str::to_owned));
+            },
+        );
+        this.poll(window, cx);
+        this
+    }
+
+    pub fn record(&self) -> &Value {
+        &self.record
+    }
+    pub fn set_server(&mut self, record: Value, cx: &mut Context<Self>) {
+        if self.record != record {
+            let status = text(&record, "status");
+            if text(&self.record, "status") != status {
+                self.last_sample = None;
+                if status != "Online" {
+                    self.history = Default::default();
+                }
+            }
+            self.record = record;
+            cx.notify();
+        }
+    }
+
+    pub fn poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let rev = self.service.event_revision("consoleOutput");
+        if !self.reading && (self.logs.is_empty() && self.last_sample.is_none() || rev != self.seen)
+        {
+            self.seen = rev;
+            self.reading = true;
+            run(
+                self.service.clone(),
+                "getServerLogs",
+                json!([self.id]),
+                w,
+                cx,
+                |this, result, _, _| {
+                    this.reading = false;
+                    if let Ok(Value::Array(logs)) = result {
+                        this.logs = logs;
+                        this.scroll.scroll_to_bottom();
+                    }
+                },
+            );
+        }
+        let revision = service::activity(cx).properties;
+        if self.properties != revision {
+            self.properties = revision;
+            run(
+                self.service.clone(),
+                "getServerProperties",
+                json!([self.id]),
+                w,
+                cx,
+                |this, result, _, _| {
+                    if let Ok(v) = result {
+                        this.props = v;
+                    }
+                },
+            );
+            run(
+                self.service.clone(),
+                "getServerDiskUsage",
+                json!([self.id]),
+                w,
+                cx,
+                |this, result, _, _| {
+                    if let Ok(v) = result {
+                        this.disk = v["bytes"].as_u64();
+                    }
+                },
+            );
+        }
+        let online = text(&self.record, "status") == "Online";
+        if self
+            .last_sample
+            .is_none_or(|last| online && last.elapsed() > Duration::from_secs(3))
+        {
+            self.last_sample = Some(Instant::now());
+            run(
+                self.service.clone(),
+                "getServerStats",
+                json!([self.id]),
+                w,
+                cx,
+                |this, result, _, _| {
+                    if let Ok(v) = result {
+                        if text(&this.record, "status") == "Online" {
+                            let history = Rc::make_mut(&mut this.history);
+                            if history.len() == 60 {
+                                history.pop_front();
+                            }
+                            history.push_back(
+                                ["playerCount", "memoryUsedMB", "tps"]
+                                    .map(|key| v[key].as_f64().filter(|n| n.is_finite())),
+                            );
+                        }
+                        this.stats = v;
+                    }
+                },
+            );
+            run(
+                self.service.clone(),
+                "getNgrokStatus",
+                json!([self.id]),
+                w,
+                cx,
+                |this, result, _, _| {
+                    if let Ok(v) = result {
+                        this.tunnel = v;
+                    }
+                },
+            );
+        }
+    }
+
+    fn mutate(
+        &mut self,
+        action: &'static str,
+        args: Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        self.working = true;
+        self.message = None;
+        cx.notify();
+        run(
+            self.service.clone(),
+            action,
+            args,
+            w,
+            cx,
+            move |this, result, w, cx| {
+                this.working = false;
+                match result {
+                    Ok(data) => {
+                        if let Some(warning) = data["tunnelWarning"].as_str() {
+                            this.message = Some((true, warning.into()));
+                        }
+                        if action == "acceptEula" {
+                            this.mutate("startServerWithSharing", json!([this.id]), w, cx);
+                        }
+                        if action == "exportServer" {
+                            this.message = Some((false, "Server export saved.".into()));
+                        }
+                    }
+                    Err(error) => this.message = Some((true, error)),
+                }
+                this.last_sample = None;
+                this.poll(w, cx);
+            },
+        );
+    }
+
+    pub fn start(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.record["eulaAccepted"] != false {
+            self.mutate("startServerWithSharing", json!([self.id]), w, cx);
+            return;
+        }
+        let this = cx.weak_entity();
+        w.open_tray(cx, move |dialog, _, _| {
+            let this = this.clone();
+            dialog.title("Accept the Minecraft EULA").child(
+                row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("read-eula")
+                            .ghost()
+                            .label("Read EULA")
+                            .on_click(|_, _, cx| cx.open_url("https://www.minecraft.net/eula")),
+                    )
+                    .child(
+                        Button::new("accept-eula")
+                            .primary()
+                            .label("Accept and start")
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let _ = this.update(cx, |this, cx| {
+                                    this.mutate("acceptEula", json!([this.id]), w, cx)
+                                });
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if text(&self.record, "status") != "Online" || self.working {
+            return;
+        }
+        let value = self.input.read(cx).value();
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        self.mutate("sendCommand", json!([self.id, value]), w, cx);
+        self.input
+            .update(cx, |input, cx| input.set_value("", w, cx));
+    }
+
+    fn export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        run(
+            self.service.clone(),
+            "pickExportPath",
+            json!([text(&self.record, "name")]),
+            w,
+            cx,
+            |this, result, w, cx| match result {
+                Ok(Value::String(path)) => {
+                    this.mutate("exportServer", json!([this.id, path]), w, cx)
+                }
+                Err(error) => this.message = Some((true, error)),
+                _ => {}
+            },
+        );
+    }
+
+    fn port(&self) -> u16 {
+        self.props
+            .as_array()
+            .and_then(|items| items.iter().find(|item| text(item, "key") == "server-port"))
+            .and_then(|item| text(item, "value").trim().parse().ok())
+            .unwrap_or(25565)
+    }
+}
