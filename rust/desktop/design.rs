@@ -460,16 +460,25 @@ pub fn player_head(name: &str, size: f32) -> Img {
             .fold(0u32, |sum, byte| sum.wrapping_add(u32::from(byte)));
         ["MHF_Steve", "MHF_Alex"][(sum % 2) as usize].to_owned()
     };
-    img(SharedUri::from(format!(
+    let radius = px(size * 0.2);
+    img(super::catalog::remote_image(format!(
         "https://mc-heads.net/avatar/{account}/64"
     )))
     .size(px(size))
     .flex_shrink_0()
-    .rounded(px(size * 0.2))
+    .rounded(radius)
+    // Offline or unknown: a quiet square instead of an empty gap.
+    .with_fallback(move || {
+        div()
+            .size(px(size))
+            .rounded(radius)
+            .bg(hsla(0., 0., 0.5, 0.18))
+            .into_any_element()
+    })
 }
 
-/// A server's icon: its own picture when one is set, otherwise a soft colored tile with
-/// its first letter. The color comes from the name, so each server keeps its look.
+/// A server's icon: its own picture when one is set, otherwise a little pixel block
+/// picked at random per server and kept, so each server keeps its look.
 pub fn server_icon(record: &Value, size: f32, _cx: &App) -> AnyElement {
     let radius = px(size * 0.28);
     if let Some(path) = record["iconPath"].as_str().filter(|path| !path.is_empty()) {
@@ -479,6 +488,12 @@ pub fn server_icon(record: &Value, size: f32, _cx: &App) -> AnyElement {
             .rounded(radius)
             .into_any_element();
     }
-    // Without a picture of its own, a server shows a little block, picked by its name.
-    super::block_icon::block(text(record, "name"), size).into_any_element()
+    // Without a picture of its own, a server shows a random block, fixed by its id.
+    let id = text(record, "id");
+    let key = if id.is_empty() {
+        text(record, "name")
+    } else {
+        id
+    };
+    super::block_icon::block(key, size).into_any_element()
 }

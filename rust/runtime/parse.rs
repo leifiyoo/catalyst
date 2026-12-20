@@ -70,6 +70,8 @@ pub(super) fn player_leave(message: &str) -> Option<&str> {
 }
 
 fn player<'a>(message: &'a str, suffix: &str) -> Option<&'a str> {
+    // Minecraft 26 logs join and leave messages as "System chat: <name> joined the game".
+    let message = message.strip_prefix("System chat: ").unwrap_or(message);
     let name = message.strip_suffix(suffix)?;
     (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
 }
@@ -216,6 +218,20 @@ impl BackupSave {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn joins_and_leaves_are_read_with_and_without_the_system_chat_prefix() {
+        assert_eq!(player_join("Steve joined the game"), Some("Steve"));
+        assert_eq!(
+            player_join("System chat: yoleiyyo joined the game"),
+            Some("yoleiyyo")
+        );
+        assert_eq!(
+            player_leave("System chat: yoleiyyo left the game"),
+            Some("yoleiyyo")
+        );
+        assert_eq!(player_join("<Alex> Bob joined the game"), None);
+    }
     use super::*;
     use std::io::BufReader;
 

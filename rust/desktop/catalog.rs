@@ -29,6 +29,7 @@ use super::{
     motion, run,
     segmented::segmented,
 };
+pub(super) use project::remote_image;
 use project::{Details, Project, avatar};
 
 const PAGE_SIZE: u64 = 20;

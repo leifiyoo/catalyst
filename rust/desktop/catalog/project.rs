@@ -372,6 +372,12 @@ impl Catalog {
     }
 }
 
+/// Any public HTTPS image, fetched with the same checks as Modrinth's pictures
+/// (GPUI itself has no HTTP client, so a plain URL would never load).
+pub(in crate::desktop) fn remote_image(url: impl Into<SharedString>) -> ImageSource {
+    image_source(url.into())
+}
+
 fn show_image(image: GalleryImage, window: &mut Window, cx: &mut App) {
     window.open_tray(cx, move |dialog, window, cx| {
         let p = Palette::of(cx);

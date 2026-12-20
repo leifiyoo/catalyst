@@ -52,8 +52,6 @@ pub(super) struct Overview {
     commands: VecDeque<String>,
     /// Which sent command the arrow keys show, counted back from the newest.
     recall: Option<usize>,
-    /// One selection across all console lines, so a drag can span several and copy them.
-    selection: gpui_kit::base::TextSelectionHandle,
 }
 
 const COMMAND_HISTORY: usize = 50;
@@ -94,7 +92,6 @@ impl Overview {
             reveal: false,
             commands: VecDeque::new(),
             recall: None,
-            selection: gpui_kit::base::TextSelectionHandle::new(String::new(), cx),
         };
         run(
             this.service.clone(),

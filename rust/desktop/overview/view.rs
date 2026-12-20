@@ -173,7 +173,9 @@ impl Render for Overview {
             .child(
                 TypeRole::Footnote
                     .style(design::scroll("console-lines").track_scroll(&self.scroll))
-                    .p_4()
+                    .px_5()
+                    .py_4()
+                    .gap(px(2.))
                     .font_family("Google Sans Code")
                     .when(self.logs.is_empty(), |ui| {
                         ui.text_color(p.muted).child(if online {
@@ -189,19 +191,23 @@ impl Render for Overview {
                             _ => p.text,
                         };
                         // One selectable run per line, time included, so copied text
-                        // reads like the log file. The text column takes the rest of the
-                        // row, so wrapped lines are measured at the width they paint at.
+                        // reads like the log file. Lines never shrink: the scroll column
+                        // would squeeze a wrapped line to its minimum height and the next
+                        // line would paint over it.
                         let (body, highlights) =
                             console::selectable(clock(line), text(line, "text"), color, p.tertiary);
-                        div().w_full().min_h(px(21.)).text_color(color).child(
-                            gpui_kit::base::SelectableText::with_handle(
-                                ("console-line", index),
-                                self.selection.clone(),
-                                body,
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .min_h(px(21.))
+                            .text_color(color)
+                            .child(
+                                // Each line is its own run; the window's selection joins
+                                // them in reading order when a drag crosses lines.
+                                gpui_kit::base::SelectableText::new(("console-line", index), body)
+                                    .document_order(index as u64)
+                                    .highlights(highlights),
                             )
-                            .document_order(index as u64)
-                            .highlights(highlights),
-                        )
                     })),
             )
             .child(
