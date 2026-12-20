@@ -24,17 +24,6 @@ pub(super) const PLAYER_EVENTS: [(&str, &str); 6] = [
     ("Deaths", "deaths"),
     ("Kills", "kills"),
 ];
-pub(super) const TRACKING_FIELDS: [(&str, &str); 9] = [
-    ("track-player-joins", "Joins and Leaves"),
-    ("track-player-versions", "Minecraft Versions"),
-    ("track-player-clients", "Client Brands"),
-    ("track-geolocation", "Geolocation"),
-    ("track-os", "Operating Systems"),
-    ("track-tps", "Tick Rate"),
-    ("track-ram", "Memory"),
-    ("track-playtime", "Playtime"),
-    ("track-fps", "FPS"),
-];
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
@@ -60,7 +49,6 @@ impl Player {
 
 pub(super) struct Snapshot {
     pub overview: Value,
-    pub tracking: Value,
     pub last_sample: Option<DateTime<Utc>>,
     started: Option<DateTime<Utc>>,
     pub players: Vec<Player>,
@@ -76,6 +64,7 @@ pub(super) struct Snapshot {
     pub clients: Vec<(String, u64)>,
     pub versions: Vec<(String, u64)>,
     pub systems: Vec<(String, u64)>,
+    pub countries: Vec<(String, u64)>,
 }
 
 impl Snapshot {
@@ -126,7 +115,6 @@ impl Snapshot {
         Self {
             started: parse_time(text(&overview, "serverStartTime")),
             overview,
-            tracking: data["trackingConfig"].take(),
             last_sample,
             by_playtime,
             by_last_join,
@@ -152,6 +140,8 @@ impl Snapshot {
                 str::trim,
             ),
             systems: distribution(&data["operatingSystems"], "os", &players, "os", str::trim),
+            // The plugin stores each player's country from its geolocation lookup.
+            countries: distribution(&Value::Null, "", &players, "country", str::trim),
             players,
         }
     }

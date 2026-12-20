@@ -8,7 +8,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
     progress::Progress,
-    switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde::Deserialize;

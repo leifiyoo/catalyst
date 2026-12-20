@@ -223,7 +223,10 @@ impl App {
             | "getServerDiskUsage"
             | "exportServer"
             | "importServer"
-            | "openImportDialog" => store::call(self, action, args),
+            | "openImportDialog"
+            | "pickServerIcon"
+            | "setServerIcon"
+            | "clearServerIcon" => store::call(self, action, args),
             "createServer"
             | "startServer"
             | "stopServer"

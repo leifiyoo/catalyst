@@ -1,3 +1,5 @@
+mod look;
+
 use super::failure;
 use crate::{App, util};
 use anyhow::{Context, Result, bail};
@@ -6,6 +8,17 @@ use serde_json::{Value, json};
 use std::{borrow::Cow, fmt::Write, sync::Arc, time::Duration};
 
 const SETTINGS: &str = "ai_assistant_settings.json";
+/// What the assistant knows about Catalyst itself, so it can point people around.
+const APP_GUIDE: &str = "About Catalyst: The dock at the bottom has Home (summary of all servers, quick actions), \
+Servers (the list; New server and Import), Analytics (player activity across servers, needs the Catalyst Analytics plugin) \
+and Settings (Appearance, Assistant, Connectivity with ngrok tunnels for playing with friends, Backups defaults, About and updates). \
+Opening a server shows tabs: Overview (start/stop/restart, join address, players, CPU and memory, the live console where commands are typed), \
+Content (Explore and install plugins or mods from Modrinth, Installed to update or remove them), \
+Files (browse and edit the server folder; plugin configs live in plugins/<Plugin>/config.yml, mods in mods/ and config/), \
+Properties (server.properties settings and the whitelist), Analytics (this server's players), \
+and Settings (name, icon, memory, Java, automatic backups, export, delete). \
+Most plugin changes need a server restart or the plugin's reload command. Players connect with the address shown on Overview; \
+friends outside the home network need a tunnel (Settings > Connectivity) or port forwarding.";
 const MAX_MESSAGES: usize = 16;
 const MAX_LOG_LINES: usize = 80;
 const ACTION_PROPERTIES: &[&str] = &[
@@ -298,7 +311,8 @@ fn normalize_action(value: &Value, server_id: &str) -> Option<Value> {
                 return None;
             }
             let content = value["content"].as_str()?;
-            if content.len() > 120_000 || content.contains('\0') {
+            // A file shown with blanked-out secrets must never be written back as is.
+            if content.len() > 120_000 || content.contains('\0') || content.contains(look::HIDDEN) {
                 return None;
             }
             (
@@ -338,6 +352,32 @@ fn normalize_action(value: &Value, server_id: &str) -> Option<Value> {
     Some(output)
 }
 
+/// The JSON object in a model answer, with or without a ```json fence around it.
+fn parse_answer(raw: &str) -> Option<Value> {
+    let raw = raw.trim();
+    let mut body = raw;
+    if let Some(fenced) = raw.strip_prefix("```") {
+        let fenced = if fenced
+            .get(..4)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("json"))
+        {
+            &fenced[4..]
+        } else {
+            fenced
+        };
+        body = fenced.trim().strip_suffix("```").unwrap_or(fenced).trim();
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .or_else(|| {
+            // Some models put a sentence before the object; take the outermost braces.
+            let start = body.find('{')?;
+            let end = body.rfind('}')?;
+            serde_json::from_str::<Value>(body.get(start..=end)?).ok()
+        })
+        .filter(Value::is_object)
+}
+
 fn model_reply(raw: &str, context: &Value, key: &str) -> Value {
     let raw = raw.trim();
     let mut body = raw;
@@ -352,7 +392,9 @@ fn model_reply(raw: &str, context: &Value, key: &str) -> Value {
         };
         body = fenced.trim().strip_suffix("```").unwrap_or(fenced).trim();
     }
-    let parsed = serde_json::from_str::<Value>(body).ok();
+    let parsed = serde_json::from_str::<Value>(body)
+        .ok()
+        .or_else(|| parse_answer(raw));
     if let Some(parsed) = parsed.as_ref()
         && let Some(reply) = parsed["reply"]
             .as_str()
@@ -388,14 +430,19 @@ fn system_prompt(app: &Arc<App>, context: &Value) -> String {
         .unwrap_or("unknown");
     let route = text(context, "route");
     let title = text(context, "pageTitle");
+    let detail = limited(text(context, "pageDetail"), 1200);
     let mut prompt = format!(
-        "You are the optional AI assistant inside Catalyst, a desktop Minecraft server manager.\n\
-Only answer questions related to Catalyst or Minecraft server management. For unrelated topics, briefly say you can only help with Catalyst/Minecraft.\n\
-Explain the current page and settings, diagnose server problems, suggest safe changes, and propose plugin/mod config edits and Minecraft server commands.\n\
-Match the language of the latest user message. Use locale only if the message language is unclear.\n\
-Keep replies short and useful; aim for 1-4 short sentences. Use Markdown for bullets, code, and short code blocks.\n\
-Locale: {locale}\nCurrent route: {route}\nCurrent page: {title}\n"
+        "You are the assistant inside Catalyst, a desktop app for running Minecraft servers.\n\
+Help with Catalyst and Minecraft servers, plugins and mods. For unrelated topics, say in one sentence that you only help with those.\n\
+Always answer in the language of the user's latest message, whatever it is. Use the locale only when the language is unclear.\n\
+Write simply, for people who aren't technical: short sentences, no jargon, 1-5 sentences or a few bullets. Use Markdown for steps and code.\n\
+When the answer is a place in the app, say exactly where to click.\n\
+{APP_GUIDE}\n\
+Locale: {locale}\nThe user is looking at: {title} ({route})\n"
     );
+    if !detail.is_empty() {
+        let _ = writeln!(prompt, "What that page shows right now: {detail}");
+    }
     if let Some(id) = context["serverId"].as_str()
         && let Ok(server) = app.server(id)
     {
@@ -430,6 +477,16 @@ Locale: {locale}\nCurrent route: {route}\nCurrent page: {title}\n"
                 let _ = writeln!(prompt, "[{}] {}", text(line, "type"), text(line, "text"));
             }
         }
+    }
+    if context["serverId"].as_str().is_some() {
+        prompt.push_str(concat!(
+            "You can look inside this server's folder before answering, read-only. To look, return only ",
+            "{\"look\":{\"list\":[\"plugins\"],\"read\":[\"plugins/Essentials/config.yml\"]}} with folder and file paths relative to the server folder ",
+            "(\"\" is the server folder itself). Catalyst sends back what it found and you answer or look again. ",
+            "Look whenever the answer depends on a plugin's or mod's files: list plugins/ (or mods/, config/) to find the right folder, then read its config. ",
+            "Never guess a plugin's settings when you can read them. Secret values come back blanked out; never ask for them or try to reveal them, ",
+            "and never propose writing a file that still contains a blanked-out value.\n",
+        ));
     }
     prompt.push_str(concat!(
         "Never claim that you changed files or settings. Every action requires user confirmation in Catalyst before it is applied.\n",
@@ -473,6 +530,26 @@ fn request_chat(app: &Arc<App>, request: &Value, settings: &Settings) -> Result<
     messages.push(json!({ "role": "system", "content": redact(&prompt, key) }));
     messages.reverse();
 
+    let server = context["serverId"].as_str().filter(|id| !id.is_empty());
+    for round in 0..=look::MAX_ROUNDS {
+        let content = complete(app, settings, &messages)?;
+        let lookup = server.zip(parse_answer(&content).as_ref().and_then(look::request));
+        let Some((id, (list, read))) = lookup.filter(|_| round < look::MAX_ROUNDS) else {
+            return Ok(model_reply(&content, context, key));
+        };
+        let mut results = look::run(app, id, &list, &read);
+        if round + 1 == look::MAX_ROUNDS {
+            results.push_str("\nThat was your last lookup. Answer the user now.\n");
+        }
+        messages.push(json!({ "role": "assistant", "content": limited(&content, 4000) }));
+        messages.push(json!({ "role": "user", "content": redact(&results, key) }));
+    }
+    bail!("The assistant took too many steps. Try asking more specifically.")
+}
+
+/// One request to the provider; returns the model's text.
+fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<String> {
+    let key = settings.api_key.as_str();
     let mut url = http_url(&settings.base_url).context("Invalid provider URL.")?;
     let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
     url.set_path(&path);
@@ -490,7 +567,7 @@ fn request_chat(app: &Arc<App>, request: &Value, settings: &Settings) -> Result<
         .json(&json!({
             "model": settings.model,
             "temperature": 0.2,
-            "max_tokens": 450,
+            "max_tokens": 1200,
             "messages": messages,
         }))
         .send()
@@ -515,7 +592,7 @@ fn request_chat(app: &Arc<App>, request: &Value, settings: &Settings) -> Result<
         .or_else(|| choice["text"].as_str())
         .filter(|content| !content.is_empty())
         .context("Provider returned no assistant message.")?;
-    Ok(model_reply(content, context, key))
+    Ok(content.to_owned())
 }
 
 pub(super) fn chat(app: &Arc<App>, request: &Value) -> Value {

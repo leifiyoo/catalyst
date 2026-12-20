@@ -11,6 +11,8 @@ use serde_json::Value;
 pub struct Metrics;
 impl Metrics {
     pub const PAGE_INSET: f32 = 24.;
+    /// Every page and the toolbar share this column, so left edges line up everywhere.
+    pub const FRAME: f32 = 960.;
     pub const CONTROL_HEIGHT: f32 = 40.;
     pub const ROW_PITCH: f32 = 62.;
     pub const SETTINGS_ROW_PITCH: f32 = 53.;
@@ -105,7 +107,6 @@ pub struct Palette {
 
 #[derive(Clone)]
 pub(super) struct Appearance {
-    pub font: SharedString,
     pub increased_contrast: bool,
 }
 impl Global for Appearance {}
@@ -125,8 +126,10 @@ impl Palette {
             background: color(0xfdfdfd, 0x18181b),
             panel: raised,
             inset: raised,
-            hover: raised,
-            selected: color(0xebf4fb, 0x1d2b36),
+            // Hover and selection are neutral and clearly lighter than a panel, so they
+            // read on cards, menus and the page alike.
+            hover: color(0xe9e9ee, 0x35353c),
+            selected: color(0xe0e0e6, 0x3d3d45),
             border: if contrast {
                 color(0xd9d9d9, 0x55555b)
             } else {
@@ -138,7 +141,8 @@ impl Palette {
             } else {
                 color(0x8e8e8e, 0x8e8e95)
             },
-            accent: rgb(0x00a8ff).into(),
+            // Rosé, taken from the app icon.
+            accent: color(0xd9527a, 0xe8678e),
             on_accent: rgb(if contrast { 0x0c0c0c } else { 0xffffff }).into(),
             positive: color(0x00c946, 0x04c54c),
             warning: color(0xf2b33d, 0xf5c664),
@@ -164,14 +168,10 @@ pub fn set_theme(mode: &str, window: Option<&mut Window>, cx: &mut App) {
         _ => Theme::sync_system_appearance(window, cx),
     }
     let p = Palette::of(cx);
-    let font = cx.try_global::<Appearance>().map_or_else(
-        || SharedString::from("Nunito"),
-        |appearance| appearance.font.clone(),
-    );
     Theme::update(cx, |theme| {
         theme.radius = px(Metrics::FIELD_RADIUS);
         theme.radius_lg = px(Metrics::TRAY_RADIUS);
-        theme.font_family = font;
+        theme.font_family = "SN Pro".into();
         theme.font_size = px(16.);
         theme.shadow = false;
         theme.motion.duration_fast = Duration::from_millis(220);
@@ -214,7 +214,7 @@ pub fn set_theme(mode: &str, window: Option<&mut Window>, cx: &mut App) {
         c.input = p.inset;
         c.caret = p.accent;
         c.ring = p.accent;
-        c.selection = p.selected;
+        c.selection = p.accent.opacity(0.32);
         c.scrollbar_thumb = p.track;
         c.scrollbar_thumb_hover = p.muted;
     });
@@ -242,16 +242,34 @@ pub fn scroll(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 /// Wraps a scroll area so its content fades out at the top and bottom edge instead of
 /// being cut off. The wrapper takes the flexible space the scroll area used to take.
-pub fn faded(area: impl IntoElement, cx: &App) -> Div {
-    let [top, bottom] = super::smooth::edge_fades(Palette::of(cx).background, 18.);
+pub fn faded(area: Stateful<Div>, handle: &ScrollHandle, cx: &App) -> Div {
     column()
         .relative()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .child(area)
-        .child(top)
-        .child(bottom)
+        .child(area.track_scroll(handle))
+        .child(super::smooth::edge_fades(
+            handle.clone(),
+            Palette::of(cx).background,
+            22.,
+        ))
+}
+
+/// A scroll handle that lives as long as the element keyed by `key` keeps rendering,
+/// for scroll areas whose view doesn't otherwise need to hold one.
+pub fn scroll_handle(
+    key: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> ScrollHandle {
+    let key: SharedString = key.into();
+    window
+        .use_keyed_state(SharedString::from(format!("{key}-scroll")), cx, |_, _| {
+            ScrollHandle::new()
+        })
+        .read(cx)
+        .clone()
 }
 
 pub fn field(label: impl Into<SharedString>, input: impl IntoElement, cx: &App) -> Div {
@@ -269,8 +287,8 @@ pub fn text<'v>(value: &'v Value, key: &str) -> &'v str {
 }
 pub fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
-        if unit == "TiB" || value < 1024. {
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if unit == "TB" || value < 1024. {
             return if unit == "B" {
                 format!("{bytes} B")
             } else {
@@ -311,8 +329,8 @@ pub fn status_pill(label: &str, cx: &App) -> Div {
         .h(px(22.))
         .px(px(9.))
         .rounded_full()
-        .bg(color.opacity(0.14))
-        .text_color(color)
+        .bg(p.control)
+        .text_color(p.text)
         .child(div().size(px(6.)).rounded_full().bg(color))
         .child(label.to_owned())
 }
@@ -426,4 +444,41 @@ pub fn mask_address(address: &str) -> String {
     } else {
         format!("{masked}:{port}")
     }
+}
+
+/// A player's face from their Minecraft skin. Bedrock players (Floodgate names) and
+/// names that aren't valid Java accounts get one of the default skins, picked by name
+/// so the same player always looks the same.
+pub fn player_head(name: &str, size: f32) -> Img {
+    let java = (3..=16).contains(&name.len())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    let account = if java {
+        name.to_owned()
+    } else {
+        let sum = name
+            .bytes()
+            .fold(0u32, |sum, byte| sum.wrapping_add(u32::from(byte)));
+        ["MHF_Steve", "MHF_Alex"][(sum % 2) as usize].to_owned()
+    };
+    img(SharedUri::from(format!(
+        "https://mc-heads.net/avatar/{account}/64"
+    )))
+    .size(px(size))
+    .flex_shrink_0()
+    .rounded(px(size * 0.2))
+}
+
+/// A server's icon: its own picture when one is set, otherwise a soft colored tile with
+/// its first letter. The color comes from the name, so each server keeps its look.
+pub fn server_icon(record: &Value, size: f32, _cx: &App) -> AnyElement {
+    let radius = px(size * 0.28);
+    if let Some(path) = record["iconPath"].as_str().filter(|path| !path.is_empty()) {
+        return img(std::path::PathBuf::from(path))
+            .size(px(size))
+            .flex_shrink_0()
+            .rounded(radius)
+            .into_any_element();
+    }
+    // Without a picture of its own, a server shows a little block, picked by its name.
+    super::block_icon::block(text(record, "name"), size).into_any_element()
 }

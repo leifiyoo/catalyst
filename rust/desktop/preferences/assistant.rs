@@ -41,6 +41,8 @@ pub struct Assistant {
     applying: bool,
     route: String,
     title: String,
+    /// What the current page shows, refreshed by the window as the user moves around.
+    detail: String,
     server: Option<String>,
 }
 
@@ -169,6 +171,7 @@ impl Assistant {
             applying: false,
             route: "/".into(),
             title: "Dashboard".into(),
+            detail: String::new(),
             server: None,
         }
     }
@@ -195,6 +198,13 @@ impl Assistant {
         self.server = server_id.map(str::to_owned);
         self.review = None;
         cx.notify();
+    }
+
+    /// Keeps the description of the current page fresh; no repaint needed.
+    pub fn set_detail(&mut self, detail: String) {
+        if self.detail != detail {
+            self.detail = detail;
+        }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -245,7 +255,11 @@ impl Assistant {
         history.extend(self.messages.iter().map(|message| json!({
             "role": if message.user { "user" } else { "assistant" }, "content": message.body.as_ref(),
         })));
-        let mut context = json!({"route": self.route, "pageTitle": self.title});
+        let mut context = json!({
+            "route": self.route,
+            "pageTitle": self.title,
+            "pageDetail": self.detail,
+        });
         if let Some(server) = &server {
             context["serverId"] = json!(server);
         }

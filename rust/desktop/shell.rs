@@ -30,12 +30,24 @@ impl Render for Desktop {
         );
         let compact = w.viewport_size().width < px(1090.);
         let assistant_on = self.assistant.read(cx).enabled();
+        if assistant_on {
+            let detail = self.page_detail(cx);
+            self.assistant.update(cx, |view, _| view.set_detail(detail));
+        }
         column()
             .size_full()
             .overflow_hidden()
             .bg(p.background)
             .text_color(p.text)
             .child(super::smooth::layer(cx.reduce_motion()))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, w, cx| this.go(true, w, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, w, cx| this.go(false, w, cx)),
+            )
             .child(self.toolbar(cx))
             .child(
                 row()
@@ -55,7 +67,15 @@ impl Render for Desktop {
                             .when_some(self.closing_error.clone(), |ui, e| {
                                 ui.child(div().py_2().child(design::error(e, cx)))
                             })
-                            .child(stage.child(content)),
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .max_w(px(Metrics::FRAME))
+                                    .mx_auto()
+                                    .child(stage.child(content)),
+                            ),
                     )
                     .when(self.show_assistant && assistant_on, |ui| {
                         ui.child(
@@ -76,6 +96,7 @@ impl Render for Desktop {
                     }),
             )
             .child(self.dock(cx))
+            .child(super::smooth::autoscroll::marker(p.tray, p.text))
             .when(self.closing, |tree| {
                 tree.child(
                     div()
@@ -111,7 +132,7 @@ impl Desktop {
             row()
                 .gap(px(14.))
                 .child(
-                    img(super::window::MARK)
+                    img(super::assets::MARK)
                         .size(px(Metrics::AVATAR_SIZE))
                         .flex_shrink_0(),
                 )
@@ -130,25 +151,35 @@ impl Desktop {
             }))
             .pt(px(12.))
             .flex_shrink_0()
-            .justify_between()
             .px(px(Metrics::PAGE_INSET))
-            .child(left)
-            .when(self.assistant.read(cx).enabled(), |bar| {
-                bar.child(
-                    glyph_button(
-                        "open-assistant",
-                        "Assistant",
-                        "assistant",
-                        if self.show_assistant { p.text } else { p.muted },
-                        Metrics::NAV_HEIGHT,
-                    )
-                    .selected(self.show_assistant)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_assistant = !this.show_assistant;
-                        cx.notify();
-                    })),
-                )
-            })
+            .child(
+                row()
+                    .w_full()
+                    .max_w(px(Metrics::FRAME))
+                    .mx_auto()
+                    .justify_between()
+                    .child(left)
+                    .when(self.assistant.read(cx).enabled(), |bar| {
+                        bar.child(
+                            glyph_button(
+                                "open-assistant",
+                                "Assistant",
+                                if self.show_assistant {
+                                    "icons/message-circle-filled.svg"
+                                } else {
+                                    "icons/message-circle.svg"
+                                },
+                                if self.show_assistant { p.text } else { p.muted },
+                                Metrics::NAV_HEIGHT,
+                            )
+                            .selected(self.show_assistant)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_assistant = !this.show_assistant;
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            )
     }
 
     /// The page switcher: a floating pill with an icon and a label per page, so the
@@ -171,13 +202,37 @@ impl Desktop {
                     .border_color(p.border)
                     .children(
                         [
-                            (Page::Dashboard, "nav-dashboard", "Home", "home"),
-                            (Page::Servers, "nav-servers", "Servers", "server"),
-                            (Page::Analytics, "nav-analytics", "Analytics", "chart"),
-                            (Page::Settings, "nav-settings", "Settings", "settings"),
+                            (
+                                Page::Dashboard,
+                                "nav-dashboard",
+                                "Home",
+                                "icons/house.svg",
+                                "icons/house-filled.svg",
+                            ),
+                            (
+                                Page::Servers,
+                                "nav-servers",
+                                "Servers",
+                                "icons/server.svg",
+                                "icons/server-filled.svg",
+                            ),
+                            (
+                                Page::Analytics,
+                                "nav-analytics",
+                                "Analytics",
+                                "icons/chart-no-axes-column.svg",
+                                "icons/chart-filled.svg",
+                            ),
+                            (
+                                Page::Settings,
+                                "nav-settings",
+                                "Settings",
+                                "icons/settings.svg",
+                                "icons/settings-filled.svg",
+                            ),
                         ]
                         .into_iter()
-                        .map(|(page, id, label, icon)| {
+                        .map(|(page, id, label, outline, filled)| {
                             let active = page == self.page
                                 || (page == Page::Servers && self.page == Page::Server);
                             let ink = if active { p.text } else { p.muted };
@@ -206,12 +261,19 @@ impl Desktop {
                                 .accessibility_label(label)
                                 .aria_selected(active)
                                 .child(
-                                    row().gap(px(8.)).child(glyph(icon, ink, 17.)).child(
-                                        typography(TypeRole::Footnote)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ink)
-                                            .child(label),
-                                    ),
+                                    row()
+                                        .gap(px(8.))
+                                        .child(glyph(
+                                            if active { filled } else { outline },
+                                            ink,
+                                            17.,
+                                        ))
+                                        .child(
+                                            typography(TypeRole::Footnote)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ink)
+                                                .child(label),
+                                        ),
                                 )
                                 .on_click(
                                     cx.listener(move |this, _, w, cx| this.navigate(page, w, cx)),
@@ -246,8 +308,6 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .gap(px(Metrics::GRID_GUTTER))
-            .max_w(px(1120.))
-            .mx_auto()
             .child(
                 row()
                     .gap(px(6.))
@@ -257,17 +317,15 @@ impl Desktop {
                         glyph_button(
                             "back-servers",
                             "Back to servers",
-                            "back",
+                            "icons/chevron-left.svg",
                             p.text,
                             Metrics::NAV_HEIGHT,
                         )
-                        // Pull the chevron onto the content edge so it lines up with
-                        // the tabs and cards below.
-                        .ml(px(-12.))
                         .on_click(
                             cx.listener(|this, _, w, cx| this.navigate(Page::Servers, w, cx)),
                         ),
                     )
+                    .child(design::server_icon(record, 44., cx))
                     .child(
                         column()
                             .min_w_0()
@@ -342,17 +400,14 @@ impl Desktop {
         let mut pane = column()
             .size_full()
             .min_h_0()
-            .max_w(px(1040.))
-            .mx_auto()
-            .gap(px(Metrics::GRID_GUTTER));
+            .gap(px(Metrics::GRID_GUTTER))
+            .child(typography(TypeRole::PageTitle).child("Analytics"));
         if records.is_empty() {
-            return pane
-                .child(typography(TypeRole::PageTitle).child("Analytics"))
-                .child(
-                    typography(TypeRole::Body)
-                        .text_color(p.muted)
-                        .child("Create a server to see its activity."),
-                );
+            return pane.child(
+                typography(TypeRole::Body)
+                    .text_color(p.muted)
+                    .child("Create a server to see its activity."),
+            );
         }
         pane = pane.child(
             row()
@@ -392,16 +447,9 @@ impl Desktop {
     }
 }
 
-fn glyph(name: &str, color: Hsla, size: f32) -> Svg {
+fn glyph(path: &'static str, color: Hsla, size: f32) -> Svg {
     svg()
-        .path(match name {
-            "home" => "icons/house.svg",
-            "server" => "icons/server.svg",
-            "chart" => "icons/chart-no-axes-column.svg",
-            "settings" => "icons/settings.svg",
-            "back" => "icons/chevron-left.svg",
-            _ => "icons/message-circle.svg",
-        })
+        .path(path)
         .size(px(size))
         .flex_shrink_0()
         .text_color(color)
@@ -410,7 +458,7 @@ fn glyph(name: &str, color: Hsla, size: f32) -> Svg {
 fn glyph_button(
     id: &'static str,
     label: &'static str,
-    icon: &str,
+    icon: &'static str,
     color: Hsla,
     width: f32,
 ) -> Button {

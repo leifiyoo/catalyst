@@ -20,7 +20,7 @@ impl Admin {
             } else {
                 format!("Last run {}", timestamp(&b.last_automatic, "%b %e, %H:%M"))
             })),
-            Switch::new("automatic-backups")
+            crate::desktop::toggle::Toggle::new("automatic-backups")
                 .accessibility_label("Automatic backups")
                 .checked(b.enabled)
                 .disabled(schedule_busy)

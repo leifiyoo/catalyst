@@ -43,7 +43,7 @@ impl Feedback {
             Self::None => None,
             Self::Saved(message) => Some(
                 typography(TypeRole::Subhead)
-                    .text_color(Palette::of(cx).positive)
+                    .text_color(Palette::of(cx).muted)
                     .child(*message),
             ),
             Self::Error(message) => Some(error(message.clone(), cx)),
@@ -317,7 +317,8 @@ impl Render for Admin {
             .child(super::design::faded(
                 scroll(format!("admin-content-{}", self.page.title()))
                     .pt(px(6.))
-                    .child(div().w_full().max_w(px(820.)).child(pane)),
+                    .child(div().w_full().child(pane)),
+                &super::design::scroll_handle(format!("admin-{}", self.page.title()), window, cx),
                 cx,
             ))
     }

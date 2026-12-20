@@ -1,24 +1,36 @@
 use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
-use gpui_kit::{HighlightStyle, Hsla, StyledText, rgb};
+use gpui_kit::{HighlightStyle, Hsla, rgb};
 use regex::Regex;
 
-pub(super) fn format(message: &str, default: Hsla) -> StyledText {
+/// A console line as one plain string, time first, with the color ranges that
+/// `SelectableText` paints over it.
+pub(super) fn selectable(
+    time: &str,
+    message: &str,
+    default: Hsla,
+    time_color: Hsla,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
     let (text, colors) = parse(message, default);
-    let text = StyledText::new(text.into_owned());
-    if colors.is_empty() {
-        text
-    } else {
-        text.with_highlights(colors.into_iter().map(|(range, color)| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(color),
-                    ..Default::default()
-                },
-            )
-        }))
-    }
+    let prefix = format!("{time}  ");
+    let offset = prefix.len();
+    let mut highlights = vec![(
+        0..time.len(),
+        HighlightStyle {
+            color: Some(time_color),
+            ..Default::default()
+        },
+    )];
+    highlights.extend(colors.into_iter().map(|(range, color)| {
+        (
+            range.start + offset..range.end + offset,
+            HighlightStyle {
+                color: Some(color),
+                ..Default::default()
+            },
+        )
+    }));
+    (prefix + &text, highlights)
 }
 
 #[cfg(test)]

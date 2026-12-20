@@ -369,6 +369,15 @@ fn launch(app: &Arc<App>, id: &str, instance: &Arc<Instance>) -> Result<()> {
         .as_f64()
         .context("Invalid server memory allocation")?
         .max(256.0) as u64;
+    let port = property(app, id, "server-port")
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(25565);
+    // Minecraft only reports a taken port after a long startup; catch it up front.
+    // The desktop recognises this sentence and offers to move the server.
+    ensure!(
+        std::net::TcpListener::bind(("0.0.0.0", port)).is_ok(),
+        "Port {port} is already in use by another server or program."
+    );
     let max_players = property(app, id, "max-players").unwrap_or_else(|| stored_capacity(&record));
     let plugins = matches!(record["framework"].as_str(), Some("Paper" | "Purpur"));
     let custom_java = record["javaPath"].as_str().filter(|path| !path.is_empty());
@@ -569,16 +578,32 @@ fn stdout(app: &App, id: &str, instance: &Instance, state: &mut State, raw: &str
         stats.online_players.remove(index);
         changed = true;
     }
+    let roster_changed = changed;
     stats.player_count = stats.online_players.len();
     if let Some(tps) = tps.filter(|value| value.is_finite()) {
         stats.tps = Some(tps);
         changed = true;
     }
     state.tps_continued = tps.is_none() && parse::tps_header(message);
+    let mut capacity_changed = false;
     if let Some(max) = parse::max_players(message) {
+        capacity_changed = stats.max_players != max;
         stats.max_players = max;
         changed = true;
     }
+    // Keep the registry's "players" in step, so every page shows the live count.
+    if state.ready
+        && (roster_changed || capacity_changed)
+        && let Err(error) = status(app, id, "Online", Some(&stats.players()), false)
+    {
+        log(
+            app,
+            id,
+            &format!("Could not save server status: {error:#}"),
+            "stderr",
+        );
+    }
+    let stats = state.stats.as_mut().expect("running processes have stats");
     if let Some((used, max)) = parse::memory(message) {
         if let Some(used) = used {
             stats.memory_used_mb = Some(used);

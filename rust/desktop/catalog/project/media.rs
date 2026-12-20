@@ -33,6 +33,19 @@ pub(super) fn image_source(url: SharedString) -> ImageSource {
     })
 }
 
+/// The pixel size of a gallery image once it has loaded, so the enlarged view can
+/// hug the picture instead of letterboxing it.
+pub(super) fn loaded_size(
+    url: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(f32, f32)> {
+    let image = window.use_asset::<RemoteImage>(url, cx)?.ok()?;
+    let size = image.size(0);
+    let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+    (width > 0. && height > 0.).then_some((width, height))
+}
+
 struct RemoteImage;
 
 impl Asset for RemoteImage {

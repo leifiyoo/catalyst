@@ -163,22 +163,18 @@ impl Analytics {
                     self.distribution(Distribution::Systems, &snapshot.systems, cx)
                         .flex_1()
                         .min_w(px(220.)),
+                )
+                .child(
+                    self.distribution(Distribution::Countries, &snapshot.countries, cx)
+                        .flex_1()
+                        .min_w(px(220.)),
                 ),
         )
     }
 }
 
-pub(super) fn avatar(player: &Player, size: Pixels) -> Avatar {
-    let name = &player.name;
-    let avatar = Avatar::new().name(name.clone()).with_size(size);
-    if name.len() <= 16
-        && !name.is_empty()
-        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-    {
-        avatar.src(format!("https://minotar.net/helm/{name}/32"))
-    } else {
-        avatar
-    }
+pub(super) fn avatar(player: &Player, size: Pixels) -> Img {
+    crate::desktop::design::player_head(&player.name, f32::from(size))
 }
 
 pub(super) fn player_row(

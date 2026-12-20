@@ -55,18 +55,12 @@ impl Editor {
                 .filter(|o| *o != "Forge")
                 .map(|option| {
                     let selected = option == create.software;
-                    let unsupported = false;
                     Button::new(option)
                         .ghost()
                         .rounded(px(Metrics::FIELD_RADIUS))
                         .h(px(Metrics::CONTROL_HEIGHT))
                         .aria_selected(selected)
-                        .accessibility_label(if unsupported {
-                            "Forge, provisioning unavailable"
-                        } else {
-                            option
-                        })
-                        .disabled(unsupported)
+                        .accessibility_label(option)
                         .when(selected, |el| {
                             el.bg(p.inset).track_focus(&create.software_focus)
                         })
@@ -76,9 +70,6 @@ impl Editor {
                                 .justify_between()
                                 .gap_3()
                                 .child(typography(TypeRole::Label).child(option))
-                                .when(unsupported, |el| {
-                                    el.child(message("Provisioning unavailable", p.muted))
-                                })
                                 .when(selected, |el| {
                                     el.child(Icon::new(IconName::Check).text_color(p.text))
                                 }),
@@ -382,7 +373,7 @@ impl Render for Editor {
         let ready=match step {
             Some(Step::Software)=>true,
             Some(Step::Version)=>self.version(cx).is_ok(),
-            Some(Step::Setup)=>self.name(cx).is_ok() && self.create.as_ref().is_some_and(|create|
+            Some(Step::Setup)=>self.name(cx).is_ok() && self.create.as_ref().is_some_and(|create| create.eula &&
                 matches!(create.limit,Load::Ready(max) if create.ram.read(cx).value().trim().parse::<u64>().is_ok_and(|value|(512..=max).contains(&value)))),
             None=>matches!(self.operation,Operation::Delete(..)) || self.name(cx).is_ok(),
         };

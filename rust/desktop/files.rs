@@ -79,6 +79,23 @@ pub struct Files {
 }
 
 impl Files {
+    /// The open folder and file, for the assistant's view of the page.
+    pub(super) fn describe(&self) -> String {
+        let folder = if self.dir.is_empty() {
+            "/"
+        } else {
+            self.dir.as_str()
+        };
+        match &self.editor {
+            Some(file) => format!(
+                "folder /{}, file /{} open in the editor",
+                folder.trim_start_matches('/'),
+                file.path
+            ),
+            None => format!("folder /{} (no file open)", folder.trim_start_matches('/')),
+        }
+    }
+
     pub fn new(
         app: Arc<catalyst::App>,
         server: &Value,
@@ -276,7 +293,7 @@ impl Files {
             self.saved = false;
             self.editor_error = Some(
                 if bytes > EDIT_LIMIT as u64 {
-                    "The editor can open files up to 2 MiB."
+                    "The editor can open files up to 2 MB."
                 } else {
                     "Binary files can't be opened in the text editor."
                 }

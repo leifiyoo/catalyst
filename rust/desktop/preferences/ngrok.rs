@@ -10,7 +10,6 @@ use gpui_kit::{
         dialog::DialogId,
         input::{InputContentType, InputEvent, InputState},
         progress::Progress,
-        switch::Switch,
     },
     prelude::FluentBuilder,
     *,
@@ -239,7 +238,6 @@ impl Ngrok {
 
 impl Render for Ngrok {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::of(cx);
         let token = self.token.as_ref().and_then(Option::as_deref);
         let credential_hint = if self.token_loading {
             "Loading authtoken status"
@@ -271,9 +269,8 @@ impl Render for Ngrok {
                             cx,
                         )
                         .child(
-                            Switch::new("enable-ngrok")
+                            crate::desktop::toggle::Toggle::new("enable-ngrok")
                                 .accessibility_label("Public tunnels")
-                                .color(p.accent)
                                 .checked(self.enabled.unwrap_or(false))
                                 .disabled(self.enabled_busy || self.enabled.is_none())
                                 .on_change(cx.listener(|this, checked: &bool, window, cx| {
@@ -385,7 +382,6 @@ impl Render for Ngrok {
                     .when(self.installing, |body| {
                         body.child(
                             Progress::new("ngrok-progress")
-                                .color(p.accent)
                                 .loading(self.progress.is_none())
                                 .value(self.progress.unwrap_or_default()),
                         )

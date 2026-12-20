@@ -90,8 +90,6 @@ impl Files {
                                     .text_color(
                                         if dirty && !self.saving && self.reading.is_none() {
                                             p.warning
-                                        } else if self.saved {
-                                            p.positive
                                         } else {
                                             p.muted
                                         },
@@ -107,7 +105,7 @@ impl Files {
                     .map(|message| error(message.clone(), cx)),
             )
             .when(too_large, |el| {
-                el.child(error("File must be 2 MiB or smaller to save.", cx))
+                el.child(error("File must be 2 MB or smaller to save.", cx))
             })
             .child(
                 div()

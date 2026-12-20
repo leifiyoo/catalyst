@@ -1,3 +1,4 @@
+mod port;
 mod view;
 
 use crate::desktop::tray::TrayExt;
@@ -47,7 +48,15 @@ pub(super) struct Overview {
     history: Rc<VecDeque<[Option<f64>; 3]>>,
     /// Shows the real address for a moment while addresses are hidden.
     reveal: bool,
+    /// Commands sent from this console, newest last, for arrow-key recall like in Minecraft.
+    commands: VecDeque<String>,
+    /// Which sent command the arrow keys show, counted back from the newest.
+    recall: Option<usize>,
+    /// One selection across all console lines, so a drag can span several and copy them.
+    selection: gpui_kit::base::TextSelectionHandle,
 }
+
+const COMMAND_HISTORY: usize = 50;
 
 impl Overview {
     pub fn new(
@@ -83,6 +92,9 @@ impl Overview {
             message: None,
             history: Default::default(),
             reveal: false,
+            commands: VecDeque::new(),
+            recall: None,
+            selection: gpui_kit::base::TextSelectionHandle::new(String::new(), cx),
         };
         run(
             this.service.clone(),
@@ -130,8 +142,14 @@ impl Overview {
                 |this, result, _, _| {
                     this.reading = false;
                     if let Ok(Value::Array(logs)) = result {
+                        // Follow new output only while the reader is at the bottom, so
+                        // scrolling up to read or select isn't yanked away.
+                        let following = this.logs.is_empty()
+                            || this.scroll.offset().y <= -this.scroll.max_offset().y + px(24.);
                         this.logs = logs;
-                        this.scroll.scroll_to_bottom();
+                        if following {
+                            this.scroll.scroll_to_bottom();
+                        }
                     }
                 },
             );
@@ -240,7 +258,12 @@ impl Overview {
                             this.message = Some((false, "Server export saved.".into()));
                         }
                     }
-                    Err(error) => this.message = Some((true, error)),
+                    Err(error) => match port::taken_port(&error)
+                        .filter(|_| action.starts_with("startServer"))
+                    {
+                        Some(taken) => this.offer_port(taken, w, cx),
+                        None => this.message = Some((true, error)),
+                    },
                 }
                 this.last_sample = None;
                 this.poll(w, cx);
@@ -290,9 +313,39 @@ impl Overview {
         if value.is_empty() {
             return;
         }
+        if self.commands.back().map(String::as_str) != Some(value) {
+            if self.commands.len() == COMMAND_HISTORY {
+                self.commands.pop_front();
+            }
+            self.commands.push_back(value.to_owned());
+        }
+        self.recall = None;
         self.mutate("sendCommand", json!([self.id, value]), w, cx);
         self.input
             .update(cx, |input, cx| input.set_value("", w, cx));
+    }
+
+    /// Up shows older commands, down newer ones and finally an empty line again.
+    fn recall(&mut self, older: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.commands.is_empty() {
+            return;
+        }
+        let last = self.commands.len() - 1;
+        self.recall = match (self.recall, older) {
+            (None, true) => Some(0),
+            (None, false) => None,
+            (Some(back), true) => Some((back + 1).min(last)),
+            (Some(0), false) => None,
+            (Some(back), false) => Some(back - 1),
+        };
+        let value = self
+            .recall
+            .and_then(|back| self.commands.get(last - back))
+            .cloned()
+            .unwrap_or_default();
+        self.input
+            .update(cx, |input, cx| input.set_value(value, w, cx));
+        cx.notify();
     }
 
     fn export(&mut self, w: &mut Window, cx: &mut Context<Self>) {

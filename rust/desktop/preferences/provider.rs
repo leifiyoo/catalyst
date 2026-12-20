@@ -4,7 +4,6 @@ use gpui_kit::{
         button::Button,
         button::ButtonVariants,
         input::{InputContentType, InputState},
-        switch::Switch,
     },
     prelude::FluentBuilder,
     *,
@@ -318,7 +317,6 @@ impl Assistant {
         let Some(saved) = setup.saved.as_ref().filter(|_| !setup.loading) else {
             return muted("Loading…", cx);
         };
-        let p = Palette::of(cx);
         let busy = setup.saving();
         let toggle = owner.downgrade();
         let save = owner.downgrade();
@@ -332,9 +330,8 @@ impl Assistant {
                         cx,
                     )
                     .child(
-                        Switch::new("assistant-enabled")
+                        crate::desktop::toggle::Toggle::new("assistant-enabled")
                             .accessibility_label("Enable assistant")
-                            .color(p.accent)
                             .checked(saved.enabled)
                             .disabled(busy)
                             .on_change(move |enabled, window, cx| {
@@ -439,11 +436,11 @@ impl Assistant {
         let busy = setup.saving();
         let url = setup.url.read(cx).value();
         let key_hint = if saved.has_key && setup.same_endpoint(saved, &url) {
-            "Saved. Leave empty to keep it."
+            Some("Saved. Leave empty to keep it.")
         } else if setup.draft_provider == Provider::Custom {
-            "Optional for your endpoint"
+            Some("Optional for your endpoint")
         } else {
-            "From your provider's dashboard"
+            None
         };
         let field = |input| div().w(px(300.)).child(input);
         column()
@@ -467,7 +464,7 @@ impl Assistant {
             )
             .child(settings_separator(cx))
             .child(
-                setting_row("API key", Some(key_hint), cx).child(field(
+                setting_row("API key", key_hint, cx).child(field(
                     naked_input("API key", &setup.key, cx)
                         .content_type(InputContentType::NewPassword)
                         .disabled(busy),

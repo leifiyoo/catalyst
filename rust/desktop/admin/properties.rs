@@ -9,7 +9,6 @@ use gpui_kit::component::{
     Disableable, IconName,
     button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
-    switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde::{Deserialize, Serialize};
@@ -183,7 +182,8 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 3] = [Self::Properties, Self::Whitelist, Self::Banlist];
+    // The banlist stays readable by the engine but isn't offered: in-game /ban covers it.
+    const ALL: [Self; 2] = [Self::Properties, Self::Whitelist];
     fn title(self) -> &'static str {
         match self {
             Self::Properties => "Server Properties",
@@ -377,7 +377,7 @@ impl Render for Properties {
                 let target = cx.weak_entity();
                 segmented(
                     "properties-pages",
-                    &["Properties", "Whitelist", "Banlist"],
+                    &["Properties", "Whitelist"],
                     Page::ALL
                         .iter()
                         .position(|page| *page == self.page)
@@ -396,10 +396,15 @@ impl Render for Properties {
             .child(faded(
                 scroll(format!("properties-content-{}", self.page.title()))
                     .pt(px(6.))
-                    .child(div().w_full().max_w(px(820.)).child(match self.page {
+                    .child(div().w_full().child(match self.page {
                         Page::Properties => self.property_panel(cx),
                         page => self.player_panel(page, cx),
                     })),
+                &crate::desktop::design::scroll_handle(
+                    format!("properties-{}", self.page.title()),
+                    window,
+                    cx,
+                ),
                 cx,
             ))
     }

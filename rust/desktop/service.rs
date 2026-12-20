@@ -39,6 +39,8 @@ pub fn run<T: 'static>(
                             | "importServer"
                             | "deleteServer"
                             | "updateServerSettings"
+                            | "setServerIcon"
+                            | "clearServerIcon"
                             | "acceptEula"
                             | "startServer"
                             | "startServerWithSharing"

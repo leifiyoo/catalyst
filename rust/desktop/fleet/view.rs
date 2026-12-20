@@ -50,20 +50,11 @@ impl Fleet {
                             .w_full()
                             .min_w_0()
                             .gap_3()
-                            .child(
-                                row()
-                                    .size(px(Metrics::ICON_SIZE))
-                                    .flex_shrink_0()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(p.inset)
-                                    .child(
-                                        Icon::empty()
-                                            .path("icons/server.svg")
-                                            .text_color(p.accent)
-                                            .size_5(),
-                                    ),
-                            )
+                            .child(crate::desktop::design::server_icon(
+                                record,
+                                Metrics::ICON_SIZE,
+                                cx,
+                            ))
                             .child(
                                 column()
                                     .min_w_0()

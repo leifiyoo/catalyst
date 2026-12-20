@@ -18,21 +18,26 @@ use crate::desktop::design::{Metrics, TypeRole, capsule, scroll, text, typograph
 
 const PROJECT: &str = "https://github.com/leifiyoo/catalyst";
 const RELEASES: &str = "https://github.com/leifiyoo/catalyst/releases";
-const LICENSES: [(&str, &str, &str); 3] = [
+const LICENSES: [(&str, &str, &str); 4] = [
     (
         "catalyst-license",
         "Catalyst",
         include_str!("../../../LICENSE"),
     ),
     (
-        "nunito-license",
-        "Nunito",
-        include_str!("../../../resources/fonts/Nunito-OFL.txt"),
+        "sn-pro-license",
+        "SN Pro",
+        include_str!("../../../resources/fonts/SNPro-OFL.txt"),
     ),
     (
         "sans-code-license",
         "Google Sans Code",
         include_str!("../../../resources/fonts/GoogleSansCode-OFL.txt"),
+    ),
+    (
+        "tabler-license",
+        "Tabler Icons",
+        include_str!("../../../resources/tabler/LICENSE"),
     ),
 ];
 
@@ -48,6 +53,8 @@ pub(super) struct About {
     queued: bool,
     update: Option<Value>,
     notice: bool,
+    /// "You're up to date" shows only after the user asked, until they leave the page.
+    pub(super) confirmed: bool,
 }
 
 impl Preferences {
@@ -75,6 +82,7 @@ impl Preferences {
                 about.checking = false;
                 match result {
                     Ok(value) => {
+                        about.confirmed = !startup;
                         let available = value["updateAvailable"].as_bool() == Some(true);
                         about.notice = available && !about.queued && (startup || about.notice);
                         about.update = Some(value);
@@ -238,7 +246,8 @@ impl Preferences {
                     .child(
                         setting_row(
                             "Updates",
-                            (!self.about.check_error
+                            (self.about.confirmed
+                                && !self.about.check_error
                                 && !self.about.checking
                                 && available.is_none()
                                 && self.about.update.is_some())
@@ -293,32 +302,40 @@ impl Preferences {
                     }),
             )
             .child(
-                group_card(cx)
-                    .child(group_title("Licenses", cx))
-                    .children(LICENSES.map(|(id, title, license)| {
-                        column()
-                            .child(
-                                setting_row(title, None, cx).child(
-                                    text_action(id, "View")
-                                        .accessibility_label(format!("View License for {title}"))
-                                        .on_click(move |_, window, cx| {
-                                            window.open_tray(cx, move |dialog, window, _| {
-                                                dialog.title(title).width(px(640.)).child(
-                                                    scroll("license-text")
-                                                        .max_h(window.viewport_size().height * 0.53)
-                                                        .child(
-                                                            typography(TypeRole::Subhead)
-                                                                .child(license),
-                                                        ),
-                                                )
-                                            });
-                                        }),
-                                ),
-                            )
-                            .when(id != "sans-code-license", |body| {
-                                body.child(settings_separator(cx))
-                            })
-                    })),
+                group_card(cx).child(group_title("Licenses", cx)).children(
+                    LICENSES
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (id, title, license))| {
+                            column()
+                                .child(
+                                    setting_row(title, None, cx).child(
+                                        text_action(id, "View")
+                                            .accessibility_label(format!(
+                                                "View License for {title}"
+                                            ))
+                                            .on_click(move |_, window, cx| {
+                                                window.open_tray(cx, move |dialog, window, _| {
+                                                    dialog.title(title).width(px(640.)).child(
+                                                        scroll("license-text")
+                                                            .max_h(
+                                                                window.viewport_size().height
+                                                                    * 0.53,
+                                                            )
+                                                            .child(
+                                                                typography(TypeRole::Subhead)
+                                                                    .child(license),
+                                                            ),
+                                                    )
+                                                });
+                                            }),
+                                    ),
+                                )
+                                .when(index + 1 < LICENSES.len(), |body| {
+                                    body.child(settings_separator(cx))
+                                })
+                        }),
+                ),
             )
     }
 }

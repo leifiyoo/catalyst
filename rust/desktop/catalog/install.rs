@@ -298,7 +298,7 @@ impl Render for Installer {
                     let compatible = compatible(version, &self.server);
                     selection = version["id"].as_str().map(|_| compatible);
                     let channel = match text(version, "versionType") {
-                        "release" => ("Stable", p.positive),
+                        "release" => ("Stable", p.muted),
                         "beta" => ("Beta", p.warning),
                         "alpha" => ("Alpha", p.warning),
                         _ => ("Build", p.muted),

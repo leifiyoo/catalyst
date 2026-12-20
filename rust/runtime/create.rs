@@ -147,6 +147,9 @@ fn create(app: &Arc<App>, input: &Value) -> Result<Value> {
             directory.join("start.bat"),
             store::start_bat(ram, &asset.jar_file)?,
         )?;
+        // Newer Minecraft versions turn the whitelist on by default, which locks
+        // friends out of a fresh server. Minecraft fills in every other key.
+        fs::write(directory.join("server.properties"), "white-list=false\n")?;
         let id = Uuid::new_v4().to_string();
         if analytics {
             progress(

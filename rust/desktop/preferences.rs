@@ -3,11 +3,9 @@ use std::{sync::Arc, time::Duration};
 use catalyst::App as Backend;
 use gpui_kit::{
     component::{
-        Disableable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        button::{Button, ButtonVariants},
         input::{Input, InputState},
         radio::{Radio, RadioGroup},
-        switch::Switch,
     },
     prelude::FluentBuilder,
     *,
@@ -74,6 +72,14 @@ pub struct Preferences {
 impl EventEmitter<PrefEvent> for Preferences {}
 
 impl Preferences {
+    /// The open settings section, for the assistant. Field values are never included.
+    pub(super) fn describe(&self) -> String {
+        Category::TABS
+            .iter()
+            .find(|(category, ..)| *category == self.category)
+            .map_or_else(String::new, |(.., label)| format!("the {label} section"))
+    }
+
     pub fn new(
         app: Arc<Backend>,
         theme: String,
@@ -129,6 +135,7 @@ impl Preferences {
                 -Metrics::TAB_TRAVEL
             });
             self.category = category;
+            self.about.confirmed = false;
             cx.notify();
         }
     }
@@ -203,9 +210,8 @@ impl Preferences {
                     .child(settings_separator(cx))
                     .child(
                         setting_row("Always on top", None, cx).child(
-                            Switch::new("always-on-top")
+                            crate::desktop::toggle::Toggle::new("always-on-top")
                                 .accessibility_label("Always on top")
-                                .color(Palette::of(cx).accent)
                                 .checked(self.top)
                                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                     this.top = *checked;
@@ -223,9 +229,8 @@ impl Preferences {
                         cx,
                     )
                     .child(
-                        Switch::new("hide-addresses")
+                        crate::desktop::toggle::Toggle::new("hide-addresses")
                             .accessibility_label("Hide addresses")
-                            .color(Palette::of(cx).accent)
                             .checked(self.hide_addresses)
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.hide_addresses = *checked;
@@ -245,9 +250,8 @@ impl Preferences {
                             cx,
                         )
                         .child(
-                            Switch::new("ask-before-close")
+                            crate::desktop::toggle::Toggle::new("ask-before-close")
                                 .accessibility_label("Ask before closing")
-                                .color(Palette::of(cx).accent)
                                 .checked(self.ask.unwrap_or(true))
                                 .disabled(self.ask_busy || self.ask.is_none())
                                 .on_change(cx.listener(|this, checked: &bool, window, cx| {
@@ -294,70 +298,45 @@ impl Render for Preferences {
                 .into_any_element(),
             Category::About => self.about_page(cx).into_any_element(),
         };
-        let p = Palette::of(cx);
+        let target = cx.weak_entity();
+        let labels = Category::TABS.map(|(_, _, label)| label);
+        let selected = Category::TABS
+            .iter()
+            .position(|(category, ..)| *category == self.category)
+            .unwrap_or(0);
         column()
             .size_full()
             .min_h_0()
-            .items_center()
-            .px(px(Metrics::PAGE_INSET))
-            .child(
-                row()
-                    .flex_none()
-                    .h(px(Metrics::NAV_HEIGHT))
-                    .justify_center()
-                    .child(typography(TypeRole::Headline).child("Settings")),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .max_w(px(640.))
-                    .flex_none()
-                    .flex_wrap()
-                    .children(Category::TABS.map(|(category, id, label)| {
-                        let selected = self.category == category;
-                        column()
-                            .flex_1()
-                            .min_w(px(112.))
-                            .child(
-                                text_action(id, label)
-                                    .w_full()
-                                    .rounded_none()
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .color(p.background.opacity(0.))
-                                            .hover(p.background.opacity(0.))
-                                            .active(p.background.opacity(0.)),
-                                    )
-                                    .text_color(if selected { p.text } else { p.tertiary })
-                                    .aria_selected(selected)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_category(category, cx);
-                                        if category == Category::Connectivity {
-                                            this.ngrok.update(cx, |ngrok, cx| {
-                                                ngrok.ensure_loaded(window, cx)
-                                            });
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .h(px(2.3))
-                                    .when(selected, |line| line.bg(p.text))
-                                    .when(!selected, |line| {
-                                        line.border_b_1().border_color(p.border)
-                                    }),
-                            )
-                    })),
-            )
+            .gap(px(Metrics::GRID_GUTTER))
+            .child(typography(TypeRole::PageTitle).child("Settings"))
+            .child(super::segmented::segmented(
+                "settings-pages",
+                &labels,
+                selected,
+                118.,
+                move |index, window, cx| {
+                    let _ = target.update(cx, |this, cx| {
+                        let category = Category::TABS[index].0;
+                        this.select_category(category, cx);
+                        if category == Category::Connectivity {
+                            this.ngrok
+                                .update(cx, |ngrok, cx| ngrok.ensure_loaded(window, cx));
+                        }
+                    });
+                },
+                window,
+                cx,
+            ))
             .child(
                 faded(
                     scroll("preferences-scroll")
-                        .py(px(Metrics::PAGE_INSET))
+                        .pt(px(6.))
+                        .pb(px(Metrics::PAGE_INSET))
                         .child(self.tab_transition.style(div().child(body), window, cx)),
+                    &crate::desktop::design::scroll_handle("preferences", window, cx),
                     cx,
                 )
-                .w_full()
-                .max_w(px(640.)),
+                .w_full(),
             )
     }
 }

@@ -139,6 +139,26 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// What the content page shows, for the assistant.
+    pub(super) fn describe(&self) -> String {
+        match &self.active {
+            Some(project) => format!("the Modrinth page of \"{}\"", project.title),
+            None if self.show_installed => "the list of installed plugins/mods".into(),
+            None => "Explore, searching Modrinth for plugins/mods".into(),
+        }
+    }
+
+    /// Leaves an open project page for the list; false when none was open.
+    pub(super) fn close_detail(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active.take().is_none() {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+}
+
+impl Catalog {
     pub fn new(
         app: Arc<Backend>,
         server: &Value,

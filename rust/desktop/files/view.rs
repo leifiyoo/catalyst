@@ -2,8 +2,8 @@ mod editor;
 
 use gpui_kit::{
     component::{
-        Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
-        button::{Button, ButtonVariants},
+        Disableable, Icon, IconName, Sizable, WindowExt,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::Editor,
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     },
@@ -88,8 +88,13 @@ impl Files {
         let refresh = Button::new("files-refresh")
             .ghost()
             .rounded_full()
-            .size(px(32.))
-            .icon(IconName::RefreshCw)
+            .size(px(26.))
+            .icon(
+                Icon::new(IconName::RefreshCw)
+                    .size_3p5()
+                    .text_color(p.tertiary),
+            )
+            .accessibility_label("Refresh")
             .tooltip(if self.list_error.is_some() {
                 "Retry"
             } else {
@@ -103,61 +108,74 @@ impl Files {
                 }
             }));
         // The path reads like an address bar: every folder on the way is a step back.
-        let mut breadcrumbs = row().gap_1().min_w_0().overflow_hidden().child(
-            Icon::new(IconName::Folder)
-                .text_color(p.muted)
-                .size_4()
-                .mr_1(),
+        // Every step has the same size, so the bar doesn't jump while browsing.
+        let crumb = |id: ElementId, label: SharedString, current: bool| {
+            Button::new(id)
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(p.panel.opacity(0.))
+                        .hover(p.hover)
+                        .active(p.selected)
+                        .foreground(if current { p.text } else { p.muted }),
+                )
+                .compact()
+                .h(px(30.))
+                .px_2()
+                .rounded(px(8.))
+                .disabled(!ready || current)
+                .child(
+                    typography(TypeRole::Subhead)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if current { p.text } else { p.muted })
+                        .truncate()
+                        .child(label),
+                )
+        };
+        let mut breadcrumbs = row().gap(px(2.)).min_w_0().overflow_hidden().child(
+            Button::new("files-root")
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(p.panel.opacity(0.))
+                        .hover(p.hover)
+                        .active(p.selected)
+                        .foreground(p.muted),
+                )
+                .size(px(30.))
+                .rounded(px(8.))
+                .icon(IconName::Folder)
+                .accessibility_label("Server folder")
+                .tooltip("Server folder")
+                .disabled(!ready || self.dir.is_empty())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.browse_ready() {
+                        this.list(String::new(), window, cx);
+                    }
+                })),
         );
-        if self.dir.is_empty() {
-            breadcrumbs = breadcrumbs.child(typography(TypeRole::RowTitle).child("Server folder"));
-        } else {
-            breadcrumbs = breadcrumbs.child(
-                Button::new("files-root")
-                    .label("Server folder")
-                    .small()
-                    .compact()
-                    .ghost()
-                    .disabled(!ready)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.browse_ready() {
-                            this.list(String::new(), window, cx);
-                        }
-                    })),
-            );
-            let mut end = 0;
-            for (index, segment) in self.dir.split('/').enumerate() {
-                end += segment.len();
-                breadcrumbs = breadcrumbs.child(
+        let mut end = 0;
+        for (index, segment) in self.dir.split('/').filter(|s| !s.is_empty()).enumerate() {
+            end += segment.len();
+            let current = end == self.dir.len();
+            let path = self.dir[..end].to_owned();
+            breadcrumbs = breadcrumbs
+                .child(
                     Icon::new(IconName::ChevronRight)
                         .text_color(p.tertiary)
                         .size_3(),
+                )
+                .child(
+                    crumb(
+                        ElementId::from(("files-crumb", index)),
+                        segment.to_owned().into(),
+                        current,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.browse_ready() {
+                            this.list(path.clone(), window, cx);
+                        }
+                    })),
                 );
-                if end == self.dir.len() {
-                    breadcrumbs = breadcrumbs.child(
-                        typography(TypeRole::RowTitle)
-                            .min_w_0()
-                            .truncate()
-                            .child(segment.to_owned()),
-                    );
-                } else {
-                    let path = self.dir[..end].to_owned();
-                    breadcrumbs = breadcrumbs.child(
-                        Button::new(("files-crumb", index))
-                            .small()
-                            .compact()
-                            .ghost()
-                            .label(segment.to_owned())
-                            .disabled(!ready)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.browse_ready() {
-                                    this.list(path.clone(), window, cx);
-                                }
-                            })),
-                    );
-                }
-                end += 1;
-            }
+            end += 1;
         }
         let mut header = row().gap_2().h(px(34.)).flex_shrink_0().child(
             div()
@@ -168,7 +186,8 @@ impl Files {
         if compact {
             header = header
                 .child(self.sort_button(Sort::Size, "Size", cx))
-                .child(self.sort_button(Sort::Modified, "Modified", cx));
+                .child(self.sort_button(Sort::Modified, "Modified", cx))
+                .child(refresh);
         } else {
             header = header
                 .child(
@@ -181,7 +200,7 @@ impl Files {
                         .w(px(122.))
                         .child(self.sort_button(Sort::Modified, "Modified", cx)),
                 )
-                .child(div().w(px(32.)));
+                .child(row().w(px(32.)).justify_center().child(refresh));
         }
         let search = search_input(&self.search, cx)
             .aria_label("Search this folder")
@@ -218,7 +237,7 @@ impl Files {
                 range
                     .filter_map(|index| this.visible.get(index))
                     .map(|&index| {
-                        this.entry_row(&this.entries[index], compact, view.downgrade(), p)
+                        this.entry_row(&this.entries[index], compact, view.downgrade(), p, cx)
                     })
                     .collect()
             })
@@ -245,8 +264,7 @@ impl Files {
                     .bg(p.panel)
                     .child(up)
                     .child(breadcrumbs.flex_1())
-                    .child(div().w(px(if compact { 150. } else { 200. })).child(search))
-                    .child(refresh),
+                    .child(div().w(px(if compact { 150. } else { 200. })).child(search)),
             )
             .when(busy, |el| {
                 el.child(
@@ -308,6 +326,7 @@ impl Files {
         compact: bool,
         view: WeakEntity<Self>,
         p: Palette,
+        cx: &App,
     ) -> AnyElement {
         let ready = self.browse_ready();
         let selected = self.editor.as_ref().is_some_and(|editor| {
@@ -326,17 +345,23 @@ impl Files {
             .gap_2()
             .px_1()
             .rounded(px(10.))
-            .hover(|el| el.bg(p.panel))
+            .hover(|el| el.bg(p.hover))
             .when(selected, |el| el.bg(p.selected))
             .child(
                 Button::new("open-file")
-                    .ghost()
+                    // The row paints hover and selection, so the button stays clear.
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(p.panel.opacity(0.))
+                            .hover(p.panel.opacity(0.))
+                            .active(p.panel.opacity(0.))
+                            .foreground(p.text),
+                    )
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .px_0()
                     .disabled(!ready)
-                    .selected(selected)
                     .tooltip(name.clone())
                     .accessibility_label(name.clone())
                     .child(

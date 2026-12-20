@@ -182,43 +182,57 @@ impl Render for Overview {
                             "Start the server to see its console."
                         })
                     })
-                    .children(self.logs.iter().map(|line| {
+                    .children(self.logs.iter().enumerate().map(|(index, line)| {
                         let color = match text(line, "type") {
                             "stderr" => p.danger,
                             "system" => p.muted,
                             _ => p.text,
                         };
-                        row()
-                            .gap_3()
-                            .min_h(px(21.))
-                            .items_start()
-                            .child(
-                                div()
-                                    .text_color(p.tertiary)
-                                    .flex_shrink_0()
-                                    .child(clock(line).to_owned()),
+                        // One selectable run per line, time included, so copied text
+                        // reads like the log file. The text column takes the rest of the
+                        // row, so wrapped lines are measured at the width they paint at.
+                        let (body, highlights) =
+                            console::selectable(clock(line), text(line, "text"), color, p.tertiary);
+                        div().w_full().min_h(px(21.)).text_color(color).child(
+                            gpui_kit::base::SelectableText::with_handle(
+                                ("console-line", index),
+                                self.selection.clone(),
+                                body,
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_color(color)
-                                    .child(console::format(text(line, "text"), color)),
-                            )
+                            .document_order(index as u64)
+                            .highlights(highlights),
+                        )
                     })),
             )
             .child(
-                div().p_2().border_t_1().border_color(p.border).child(
-                    Input::new(&self.input)
-                        .h(px(Metrics::CONTROL_HEIGHT))
-                        .aria_label("Minecraft command")
-                        .appearance(false)
-                        .prefix(
-                            typography(TypeRole::RowTitle)
-                                .text_color(p.tertiary)
-                                .child("›"),
-                        )
-                        .disabled(!online),
-                ),
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                        let keys = &event.keystroke;
+                        if keys.modifiers.modified() {
+                            return;
+                        }
+                        match keys.key.as_str() {
+                            "up" => this.recall(true, w, cx),
+                            "down" => this.recall(false, w, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        Input::new(&self.input)
+                            .h(px(Metrics::CONTROL_HEIGHT))
+                            .aria_label("Minecraft command")
+                            .appearance(false)
+                            .prefix(
+                                typography(TypeRole::RowTitle)
+                                    .text_color(p.tertiary)
+                                    .child("›"),
+                            )
+                            .disabled(!online),
+                    ),
             );
         column()
             .size_full()

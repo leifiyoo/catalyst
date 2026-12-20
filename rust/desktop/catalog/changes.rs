@@ -67,13 +67,13 @@ impl Catalog {
                                 } else {
                                     entries.insert(0, entry.take());
                                 }
-                                this.selected_install = Some(project.id);
-                                this.install_scroll.set_offset(point(px(0.), px(0.)));
+                                // Installing keeps the user where they are; only an
+                                // update from the installed list re-selects the entry.
+                                if !matches!(change, Change::Install) {
+                                    this.selected_install = Some(project.id);
+                                    this.install_scroll.set_offset(point(px(0.), px(0.)));
+                                }
                             }
-                        }
-                        if matches!(change, Change::Install) {
-                            this.show_installed = true;
-                            this.active = None;
                         }
                         this.feedback = Some(Ok(message));
                         finish(Ok(()), window, cx);

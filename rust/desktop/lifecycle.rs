@@ -95,16 +95,6 @@ impl Desktop {
                 .find(|r| text(r, "id") == server.id)
                 .cloned();
             if let Some(record) = record {
-                if text(server.overview.read(cx).record(), "status") != text(&record, "status") {
-                    self.activity.push_back(format!(
-                        "{} · {}",
-                        text(&record, "name"),
-                        text(&record, "status")
-                    ));
-                    if self.activity.len() > 8 {
-                        self.activity.pop_front();
-                    }
-                }
                 server
                     .properties
                     .update(cx, |view, cx| view.set_server(&record, cx));

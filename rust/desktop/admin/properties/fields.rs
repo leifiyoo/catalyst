@@ -138,7 +138,7 @@ impl Properties {
                 )
                 .into_any_element()
         } else if matches!(prop.line.value.as_str(), "true" | "false") {
-            Switch::new(("property-toggle", index))
+            crate::desktop::toggle::Toggle::new(("property-toggle", index))
                 .accessibility_label(key.clone())
                 .checked(prop.line.value == "true")
                 .disabled(busy)

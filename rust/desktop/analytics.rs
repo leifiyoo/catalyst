@@ -109,7 +109,6 @@ pub struct Analytics {
     pane: Pane,
     pane_motion: Transition,
     memory_motion: Transition,
-    tracking: bool,
     memory_mb: bool,
     query: Entity<InputState>,
     sort_control: Entity<SelectState<Vec<PlayerSort>>>,
@@ -117,7 +116,7 @@ pub struct Analytics {
     online_only: bool,
     filtered: Vec<usize>,
     selected_player: Option<SharedString>,
-    distribution_open: [bool; 3],
+    distribution_open: [bool; 4],
     pane_scrolls: [ScrollHandle; 5],
     player_scroll: ScrollHandle,
     list_scroll: UniformListScrollHandle,
@@ -174,7 +173,6 @@ impl Analytics {
             pane: Pane::default(),
             pane_motion: Transition::default(),
             memory_motion: Transition::default(),
-            tracking: false,
             memory_mb: false,
             query,
             sort_control,
@@ -182,7 +180,7 @@ impl Analytics {
             online_only: false,
             filtered: Vec::new(),
             selected_player: None,
-            distribution_open: [false; 3],
+            distribution_open: [false; 4],
             pane_scrolls: std::array::from_fn(|_| ScrollHandle::new()),
             player_scroll: ScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
@@ -382,36 +380,16 @@ impl Render for Analytics {
                     })),
             )
             .child(
-                row()
-                    .gap_2()
-                    .children(self.snapshot.as_ref().map(|_| {
-                        capsule("analytics-tracking")
-                            .ghost()
-                            .aria_expanded(self.tracking)
-                            .bg(if self.tracking {
-                                p.panel
-                            } else {
-                                p.background.opacity(0.)
-                            })
-                            .label("What's tracked")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tracking = !this.tracking;
-                                if this.tracking {
-                                    this.current_scroll().set_offset(point(px(0.), px(0.)));
-                                }
-                                cx.notify();
-                            }))
-                    }))
-                    .child(
-                        capsule("analytics-refresh")
-                            .ghost()
-                            .label("Refresh")
-                            .loading(self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.refresh(window, cx);
-                                cx.notify();
-                            })),
-                    ),
+                row().gap_2().child(
+                    capsule("analytics-refresh")
+                        .ghost()
+                        .label("Refresh")
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refresh(window, cx);
+                            cx.notify();
+                        })),
+                ),
             );
         let mut page = column()
             .flex_1()
@@ -488,15 +466,15 @@ impl Render for Analytics {
         );
         let pane = self.pane(snapshot, live, window, cx);
         let pane = self.pane_motion.style(pane, window, cx);
+        let handle = self.current_scroll().clone();
         page.child(tabs).child(faded(
             scroll("analytics-content")
-                .track_scroll(self.current_scroll())
                 .gap(px(Metrics::GRID_GUTTER))
                 .pr_2()
                 .pt_2()
                 .pb(px(Metrics::PAGE_INSET))
-                .children(self.tracking.then(|| self.tracking_panel(snapshot, cx)))
                 .child(pane),
+            &handle,
             cx,
         ))
     }

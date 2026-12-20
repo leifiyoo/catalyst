@@ -11,10 +11,11 @@ use super::{
     motion,
 };
 
-/// Home: how many servers run, then every server as a card, then what happened lately.
+/// Home: how many servers run, a summary across them, every server as a card, and the
+/// ways to add another.
 pub(super) fn view(
     this: &Desktop,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Desktop>,
 ) -> impl IntoElement {
     let p = Palette::of(cx);
@@ -30,7 +31,6 @@ pub(super) fn view(
     let cards = registry
         .records
         .iter()
-        .take(8)
         .enumerate()
         .map(|(index, record)| {
             motion::rise(
@@ -99,59 +99,18 @@ pub(super) fn view(
     } else {
         column()
             .gap_3()
-            .child(
-                row()
-                    .justify_between()
-                    .child(section_title("Servers", p))
-                    .when(count > 0, |el| {
-                        el.child(
-                            Button::new("all-servers")
-                                .ghost()
-                                .rounded_full()
-                                .label(if count > 8 { "View all" } else { "Manage" })
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.navigate(Page::Servers, w, cx)
-                                })),
-                        )
-                    }),
-            )
+            .child(section_title("Servers", p))
             .when(loading && count == 0, |el| {
                 el.child(div().h(px(96.)).rounded(px(18.)).bg(p.panel))
             })
             .child(div().grid().grid_cols(2).gap_3().children(cards))
     };
-    let activity = (!this.activity.is_empty()).then(|| {
-        column()
-            .gap_3()
-            .child(section_title("Recent activity", p))
-            .child(
-                column()
-                    .rounded(px(18.))
-                    .bg(p.panel)
-                    .px_4()
-                    .py_2()
-                    .children(this.activity.iter().rev().take(6).enumerate().map(
-                        |(index, message)| {
-                            row()
-                                .gap_3()
-                                .min_h(px(40.))
-                                .when(index > 0, |el| el.border_t_1().border_color(p.border))
-                                .child(div().size(px(6.)).rounded_full().bg(p.tertiary))
-                                .child(
-                                    typography(TypeRole::Subhead)
-                                        .truncate()
-                                        .child(message.clone()),
-                                )
-                        },
-                    )),
-            )
-    });
+    let summary = (count > 0).then(|| summary(&registry.records, cx));
+    let actions = (count > 0).then(|| quick_actions(cx));
     design::faded(
         design::scroll("family-home").child(
             column()
                 .w_full()
-                .max_w(px(760.))
-                .mx_auto()
                 .gap(px(28.))
                 .pb(px(40.))
                 .child(hero)
@@ -163,11 +122,130 @@ pub(super) fn view(
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     )
                 })
+                .children(summary)
                 .child(servers)
-                .children(activity),
+                .children(actions),
         ),
+        &design::scroll_handle("home", window, cx),
         cx,
     )
+}
+
+/// Three figures across all servers, so the page answers "what's going on" at a glance.
+fn summary(records: &[Value], cx: &Context<Desktop>) -> Div {
+    let p = Palette::of(cx);
+    let online: Vec<&Value> = records
+        .iter()
+        .filter(|record| text(record, "status") == "Online")
+        .collect();
+    let players: u64 = online
+        .iter()
+        .filter_map(|record| {
+            text(record, "players")
+                .split('/')
+                .next()
+                .and_then(|count| count.trim().parse::<u64>().ok())
+        })
+        .sum();
+    let memory: u64 = online
+        .iter()
+        .filter_map(|record| record["ramMB"].as_u64())
+        .sum();
+    let tile = |label: &'static str, value: String, note: String| {
+        column()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .p_4()
+            .rounded(px(18.))
+            .bg(p.panel)
+            .child(
+                typography(TypeRole::Footnote)
+                    .text_color(p.muted)
+                    .child(label),
+            )
+            .child(typography(TypeRole::Headline).child(value))
+            .child(
+                typography(TypeRole::Footnote)
+                    .text_color(p.tertiary)
+                    .child(note),
+            )
+    };
+    row()
+        .gap_3()
+        .child(tile(
+            "Players",
+            players.to_string(),
+            if online.is_empty() {
+                "No server running".into()
+            } else {
+                "Online right now".into()
+            },
+        ))
+        .child(tile(
+            "Running",
+            format!("{} of {}", online.len(), records.len()),
+            "Servers".into(),
+        ))
+        .child(tile(
+            "Memory",
+            design::size(memory.saturating_mul(1024 * 1024)),
+            "Reserved by running servers".into(),
+        ))
+}
+
+/// The two ways to add a server, kept on the home page so they're one click away.
+fn quick_actions(cx: &Context<Desktop>) -> Div {
+    let p = Palette::of(cx);
+    let action = |id: &'static str, title: &'static str, detail: &'static str| {
+        Button::new(id)
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(p.panel)
+                    .hover(p.hover)
+                    .active(p.selected)
+                    .foreground(p.text),
+            )
+            .flex_1()
+            .h_auto()
+            .p_4()
+            .rounded(px(18.))
+            .child(
+                column()
+                    .w_full()
+                    .items_start()
+                    .gap(px(2.))
+                    .child(typography(TypeRole::RowTitle).child(title))
+                    .child(
+                        typography(TypeRole::Footnote)
+                            .text_color(p.muted)
+                            .child(detail),
+                    ),
+            )
+    };
+    column()
+        .gap_3()
+        .child(section_title("Add a server", p))
+        .child(
+            row()
+                .gap_3()
+                .child(
+                    action("home-new", "New server", "Paper, Fabric, Vanilla and more").on_click(
+                        cx.listener(|this, _, w, cx| {
+                            this.navigate(Page::Servers, w, cx);
+                            this.fleet.update(cx, |v, cx| v.begin_create(w, cx));
+                        }),
+                    ),
+                )
+                .child(
+                    action("home-import", "Import server", "From a Catalyst ZIP export").on_click(
+                        cx.listener(|this, _, w, cx| {
+                            this.navigate(Page::Servers, w, cx);
+                            this.fleet.update(cx, |v, cx| v.begin_import(w, cx));
+                        }),
+                    ),
+                ),
+        )
 }
 
 fn section_title(title: &'static str, p: Palette) -> Div {
@@ -213,22 +291,7 @@ fn server_card(record: &Value, cx: &Context<Desktop>) -> Div {
                             row()
                                 .w_full()
                                 .gap_3()
-                                .child(
-                                    div()
-                                        .size(px(40.))
-                                        .flex_shrink_0()
-                                        .rounded(px(12.))
-                                        .bg(if online { p.accent } else { p.control })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            gpui_kit::component::Icon::new(
-                                                gpui_kit::assets::IconName::Server,
-                                            )
-                                            .text_color(if online { p.on_accent } else { p.muted }),
-                                        ),
-                                )
+                                .child(design::server_icon(record, 40., cx))
                                 .child(
                                     column()
                                         .flex_1()

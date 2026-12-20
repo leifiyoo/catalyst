@@ -3,7 +3,6 @@ use players::player_row;
 
 use gpui_kit::component::{
     Sizable as _,
-    avatar::Avatar,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::Input,
@@ -17,8 +16,8 @@ use super::{
     Analytics, Pane,
     charts::{self, TrendKind},
     data::{
-        PLAYER_EVENTS, Player, SERVER_EVENTS, Series, Snapshot, TRACKING_FIELDS, count, decimal,
-        duration_counter, memory_percent, memory_summary, normalize_brand, parse_time, timestamp,
+        PLAYER_EVENTS, Player, SERVER_EVENTS, Series, Snapshot, count, decimal, duration_counter,
+        memory_percent, memory_summary, normalize_brand, parse_time, timestamp,
     },
 };
 use crate::desktop::design::{
@@ -252,24 +251,6 @@ impl Analytics {
             )
     }
 
-    pub(super) fn tracking_panel(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let p = Palette::of(cx);
-        let panel = card(p).child(section("What is tracked", cx));
-        if !snapshot.tracking.is_object() {
-            return panel.child(muted("Not reported by this server yet.", p));
-        }
-        panel
-            .child(muted("Change this in CatalystAnalytics/config.yml.", p))
-            .child(column().children(TRACKING_FIELDS.map(|(key, label)| {
-                let state = match snapshot.tracking[key].as_bool() {
-                    Some(true) => "On",
-                    Some(false) => "Off",
-                    None => "—",
-                };
-                fact(label, state, p)
-            })))
-    }
-
     fn distribution(
         &self,
         group: Distribution,
@@ -346,6 +327,7 @@ enum Distribution {
     Clients,
     Versions,
     Systems,
+    Countries,
 }
 
 impl Distribution {
@@ -354,6 +336,7 @@ impl Distribution {
             Self::Clients => "Clients",
             Self::Versions => "Versions",
             Self::Systems => "Systems",
+            Self::Countries => "Countries",
         }
     }
 }

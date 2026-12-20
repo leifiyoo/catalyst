@@ -33,7 +33,7 @@ impl Catalog {
         let p = Palette::of(cx);
         self.feedback.as_ref().map(|message| match message {
             Ok(message) => typography(TypeRole::Subhead)
-                .text_color(p.positive)
+                .text_color(p.muted)
                 .child(message.clone()),
             Err(message) => error(message.clone(), cx),
         })
@@ -60,8 +60,8 @@ impl Catalog {
                 .h(px(30.))
                 .px_3()
                 .rounded_full()
-                .bg(p.positive.opacity(0.14))
-                .text_color(p.positive)
+                .bg(p.control)
+                .text_color(p.muted)
                 .child(Icon::new(IconName::Check).size(px(14.)))
                 .child("Installed")
                 .into_any_element();
@@ -173,7 +173,6 @@ impl Render for Catalog {
                             })
                             .ghost()
                             .rounded_full()
-                            .ml(px(-10.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active = None;
                                 cx.notify();
@@ -187,8 +186,8 @@ impl Render for Catalog {
                 )
                 .child(faded(
                     scroll((ElementId::from("modrinth-project"), project.id.clone()))
-                        .track_scroll(&self.detail_scroll)
                         .child(self.details_view(project, cx).pb(px(Metrics::PAGE_INSET))),
+                    &self.detail_scroll,
                     cx,
                 ));
         }
@@ -215,16 +214,14 @@ impl Render for Catalog {
             );
         if self.show_installed {
             root.child(faded(
-                scroll("modrinth-installed")
-                    .track_scroll(&self.install_scroll)
-                    .child(self.installed_view(cx)),
+                scroll("modrinth-installed").child(self.installed_view(cx)),
+                &self.install_scroll,
                 cx,
             ))
         } else {
             root.child(faded(
-                scroll("modrinth-browse")
-                    .track_scroll(&self.browse_scroll)
-                    .child(self.browse_view(cx)),
+                scroll("modrinth-browse").child(self.browse_view(cx)),
+                &self.browse_scroll,
                 cx,
             ))
         }

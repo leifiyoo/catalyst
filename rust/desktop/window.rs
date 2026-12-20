@@ -1,4 +1,4 @@
-use super::{Desktop, design::Appearance, service::Activity};
+use super::{Desktop, assets::Assets, design::Appearance, service::Activity};
 use catalyst::App as Services;
 use gpui_kit::*;
 use serde_json::Value;
@@ -6,27 +6,6 @@ use std::{
     borrow::Cow,
     sync::{Arc, Mutex},
 };
-
-struct Assets;
-pub(super) const MARK: &str = "catalyst/mark.png";
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        if path == MARK {
-            // Prefilter at 2× the 36 px slot; the GPU atlas has no mipmaps.
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../../resources/logo-dashboard.png"
-            ))));
-        }
-        gpui_kit::assets::AllAssets.load(path)
-    }
-    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        let mut files = gpui_kit::assets::AllAssets.list(path)?;
-        if MARK.starts_with(path) {
-            files.push(MARK.into());
-        }
-        Ok(files)
-    }
-}
 
 pub fn launch(service: Arc<Services>, settings: Value) -> anyhow::Result<()> {
     let failure = Arc::new(Mutex::new(None));
@@ -38,23 +17,17 @@ pub fn launch(service: Arc<Services>, settings: Value) -> anyhow::Result<()> {
             gpui_kit::init(cx);
             cx.set_global(Activity::default());
             let _ = cx.text_system().add_fonts(vec![
-                Cow::Borrowed(include_bytes!("../../resources/fonts/Nunito-Variable.ttf")),
+                Cow::Borrowed(include_bytes!("../../resources/fonts/SNPro-Regular.otf")),
+                Cow::Borrowed(include_bytes!("../../resources/fonts/SNPro-Medium.otf")),
+                Cow::Borrowed(include_bytes!("../../resources/fonts/SNPro-Semibold.otf")),
+                Cow::Borrowed(include_bytes!("../../resources/fonts/SNPro-Bold.otf")),
                 Cow::Borrowed(include_bytes!(
                     "../../resources/fonts/GoogleSansCode-VariableFont_wght.ttf"
                 )),
             ]);
-            let font = cx
-                .text_system()
-                .all_font_names()
-                .into_iter()
-                .find(|name| matches!(name.as_str(), "SF Pro Rounded" | ".SF NS Rounded"))
-                .unwrap_or_else(|| "Nunito".into());
             let (reduced_motion, increased_contrast) = accessibility();
             cx.set_reduce_motion(reduced_motion);
-            cx.set_global(Appearance {
-                font: font.into(),
-                increased_contrast,
-            });
+            cx.set_global(Appearance { increased_contrast });
             // Use the native system title bar so the window controls match the platform.
             let mut options = WindowOptions {
                 titlebar: Some(TitlebarOptions {

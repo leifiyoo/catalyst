@@ -1,20 +1,25 @@
 mod admin;
 mod analytics;
+mod assets;
+mod block_icon;
 mod catalog;
 mod console;
 mod dashboard;
 pub mod design;
 mod files;
 mod fleet;
+mod history;
 mod lifecycle;
 mod motion;
 mod navigation;
 mod overview;
+mod page_context;
 mod preferences;
 mod segmented;
 mod service;
 mod shell;
 mod smooth;
+mod toggle;
 mod tray;
 mod window;
 
@@ -132,6 +137,7 @@ struct Desktop {
     page: Page,
     transition: motion::Transition,
     server_transition: motion::Transition,
+    history: history::History,
     server: Option<Server>,
     fleet: Entity<Fleet>,
     preferences: Entity<Preferences>,
@@ -151,7 +157,6 @@ struct Desktop {
     properties_rev: u64,
     status_rev: u64,
     next_backup: Instant,
-    activity: std::collections::VecDeque<String>,
     dashboard_stats: std::collections::HashMap<String, Value>,
     last_dashboard_stats: Option<Instant>,
     dashboard_work: Option<Task<()>>,
@@ -247,6 +252,7 @@ impl Desktop {
             page: Page::Dashboard,
             transition: Default::default(),
             server_transition: Default::default(),
+            history: Default::default(),
             server: None,
             fleet,
             preferences,
@@ -266,7 +272,6 @@ impl Desktop {
             properties_rev: 0,
             status_rev: 0,
             next_backup: Instant::now() + Duration::from_secs(900),
-            activity: Default::default(),
             dashboard_stats: Default::default(),
             last_dashboard_stats: None,
             dashboard_work: None,

@@ -232,26 +232,11 @@ impl Properties {
             .iter()
             .enumerate()
             .map(|(index, name)| {
-                let initial = name
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
                 row()
                     .gap_3()
                     .min_h(px(56.))
                     .px(px(14.))
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(p.control)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(typography(TypeRole::Footnote).child(initial)),
-                    )
+                    .child(crate::desktop::design::player_head(name, 32.))
                     .child(
                         typography(TypeRole::RowTitle)
                             .flex_1()

@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::{Catalog, date, rows, text};
 use crate::desktop::design::{Metrics, Palette, TypeRole, column, error, row, typography};
-use media::{image_source, safe_https};
+use media::{image_source, loaded_size, safe_https};
 
 const IMAGE_RADIUS: f32 = 8.;
 
@@ -256,9 +256,20 @@ impl Catalog {
                 if let Some(image) = details.gallery.get(self.gallery) {
                     let count = details.gallery.len();
                     let fullscreen = image.clone();
-                    body =
-                        body.child(
-                            column().gap_2().child(preview(image, px(240.), p)).child(
+                    let clicked = image.clone();
+                    body = body.child(
+                        column()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("modrinth-preview")
+                                    .cursor_pointer()
+                                    .child(preview(image, px(240.), p))
+                                    .on_click(move |_, window, cx| {
+                                        show_image(clicked.clone(), window, cx)
+                                    }),
+                            )
+                            .child(
                                 row()
                                     .justify_between()
                                     .gap_2()
@@ -324,7 +335,7 @@ impl Catalog {
                                             ),
                                     ),
                             ),
-                        );
+                    );
                 }
                 body.child(
                     column()
@@ -364,15 +375,31 @@ impl Catalog {
 fn show_image(image: GalleryImage, window: &mut Window, cx: &mut App) {
     window.open_tray(cx, move |dialog, window, cx| {
         let p = Palette::of(cx);
-        let height = (window.viewport_size().height - px(180.)).max(px(100.));
-        dialog.width(px(1040.)).title(image.title.clone()).child(
-            column()
-                .gap_2()
-                .child(preview(&image, height, p))
-                .when(!image.description.is_empty(), |el| {
-                    el.child(div().text_color(p.muted).child(image.description.clone()))
-                }),
-        )
+        let viewport = window.viewport_size();
+        let room_w = f32::from(viewport.width - px(96.)).max(200.);
+        let room_h = f32::from(viewport.height - px(200.)).max(120.);
+        let url: SharedString = image.url.as_str().to_owned().into();
+        // Fit the picture into the window at its own aspect ratio and make the tray
+        // exactly that wide, so there are no empty bands beside or under it.
+        let (width, height) = match loaded_size(&url, window, cx) {
+            Some((w, h)) => {
+                let scale = (room_w / w).min(room_h / h).min(2.);
+                (w * scale, h * scale)
+            }
+            None => (room_w.min(720.), room_h.min(405.)),
+        };
+        let inset = Metrics::TRAY_TEXT_INSET * 2.;
+        dialog
+            .width(px(width + inset))
+            .title(image.title.clone())
+            .child(
+                column()
+                    .gap_2()
+                    .child(preview(&image, px(height), p))
+                    .when(!image.description.is_empty(), |el| {
+                        el.child(div().text_color(p.muted).child(image.description.clone()))
+                    }),
+            )
     });
 }
 

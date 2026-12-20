@@ -5,7 +5,6 @@ use gpui_kit::component::{
     Disableable, WindowExt,
     button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
-    switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::{Map, Value, json};
@@ -51,9 +50,9 @@ impl Config {
                 .memory
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| "Enter memory as a whole number in MiB.")?;
+                .map_err(|_| "Enter memory as a whole number in MB.")?;
             if memory < 512 {
-                return Err("Allocate at least 512 MiB of memory.");
+                return Err("Allocate at least 512 MB of memory.");
             }
             if maximum.is_none_or(|max| memory > max) {
                 return Err(if maximum.is_none() {
@@ -102,6 +101,7 @@ pub(super) struct Settings {
     analytics: bool,
     saving: bool,
     choosing_java: bool,
+    choosing_icon: bool,
     opening_folder: bool,
     memory_limit: Readout,
     disk: Readout,
@@ -139,6 +139,7 @@ impl Settings {
             java,
             saving: false,
             choosing_java: false,
+            choosing_icon: false,
             opening_folder: false,
             memory_limit: Readout::default(),
             disk: Readout::default(),

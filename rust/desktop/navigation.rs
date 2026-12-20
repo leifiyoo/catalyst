@@ -37,9 +37,46 @@ impl Desktop {
                 None => ("/servers".into(), "Servers", None),
             },
         };
+        self.history.visit(history::Place {
+            page,
+            server: id.filter(|_| page == Page::Server).map(str::to_owned),
+            tab: self
+                .server
+                .as_ref()
+                .map_or(Tab::Overview, |server| server.tab),
+        });
         self.assistant
             .update(cx, |view, cx| view.set_context(&route, title, id, cx));
         cx.notify();
+    }
+
+    /// The mouse's back and forward buttons. Back first closes an open plugin page,
+    /// then walks the page history.
+    pub(super) fn go(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        if back
+            && self.page == Page::Server
+            && let Some(server) = &self.server
+            && server.tab == Tab::Content
+            && let Some(catalog) = &server.catalog
+            && catalog.update(cx, |catalog, cx| catalog.close_detail(cx))
+        {
+            return;
+        }
+        let Some(place) = self.history.step(back) else {
+            return;
+        };
+        self.history.replaying = true;
+        match &place.server {
+            Some(id) if place.page == Page::Server => {
+                self.open_server(id, false, w, cx);
+                self.tab(place.tab, w, cx);
+            }
+            _ => self.navigate(place.page, w, cx),
+        }
+        self.history.replaying = false;
     }
 
     pub(super) fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -106,6 +143,12 @@ impl Desktop {
             };
             self.server_transition = Default::default();
             self.server = Some(Server::new(&self.service, &record, w, cx));
+        } else if self.page != Page::Server
+            && let Some(server) = &mut self.server
+            && !server.admin.read(cx).mutating()
+        {
+            // Coming back to a server always starts on its overview.
+            server.tab = Tab::Overview;
         }
         self.set_page(Page::Server, cx);
         if start && let Some(server) = &self.server {

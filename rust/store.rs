@@ -1,5 +1,6 @@
 mod archive;
 mod files;
+mod icon;
 
 use crate::{App, util};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -554,6 +555,7 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
                 .unwrap_or(Value::Null));
         }
         "openImportDialog" => return archive::pick_archive(),
+        "pickServerIcon" => return icon::pick(),
         "importServer" => {
             return archive::import(
                 app,
@@ -566,6 +568,8 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
     let id = util::arg(args, 0)?;
     match action {
         "deleteServer" => return delete_server(app, id),
+        "setServerIcon" => return icon::set(app, id, Path::new(util::arg(args, 1)?)),
+        "clearServerIcon" => return icon::clear(app, id),
         "updateServerSettings" => update_settings(app, id, &args[1])?,
         "acceptEula" => {
             amend(app, id, |record| {

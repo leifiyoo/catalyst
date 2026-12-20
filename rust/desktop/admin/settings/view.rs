@@ -21,9 +21,38 @@ impl Admin {
         let limit = &s.memory_limit;
         let hint = |value: String| Some(SharedString::from(value));
 
+        let has_icon = self.server["iconPath"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty());
         let general = group(
             "General",
             vec![
+                list_row(
+                    "Icon",
+                    hint("Also shown in Minecraft's server list".into()),
+                    row()
+                        .gap_2()
+                        .child(crate::desktop::design::server_icon(&self.server, 36., cx))
+                        .when(has_icon, |el| {
+                            el.child(
+                                soft_capsule("clear-icon", cx)
+                                    .label("Remove")
+                                    .disabled(locked || s.choosing_icon)
+                                    .on_click(cx.listener(|this, _, w, cx| this.clear_icon(w, cx))),
+                            )
+                        })
+                        .child(
+                            soft_capsule("choose-icon", cx)
+                                .label(if s.choosing_icon {
+                                    "Choosing…"
+                                } else {
+                                    "Change"
+                                })
+                                .disabled(locked || s.choosing_icon)
+                                .on_click(cx.listener(|this, _, w, cx| this.choose_icon(w, cx))),
+                        ),
+                    cx,
+                ),
                 list_row(
                     "Name",
                     None,
@@ -38,12 +67,12 @@ impl Admin {
                     "Memory",
                     match (limit.loading, limit.value) {
                         (true, _) => hint("Checking system memory…".into()),
-                        (_, Some(max)) => hint(format!("MiB · up to {max}")),
-                        _ => hint("MiB".into()),
+                        (_, Some(max)) => hint(format!("MB · up to {max}")),
+                        _ => hint("MB".into()),
                     },
                     div().w(px(140.)).child(
                         naked_input(&s.memory, cx)
-                            .aria_label("Allocated memory in MiB")
+                            .aria_label("Allocated memory in MB")
                             .disabled(locked),
                     ),
                     cx,
@@ -81,7 +110,7 @@ impl Admin {
                         list_row(
                             "Analytics",
                             hint("Players, TPS and activity over time".into()),
-                            Switch::new("enable-analytics")
+                            crate::desktop::toggle::Toggle::new("enable-analytics")
                                 .accessibility_label("Collect analytics")
                                 .checked(s.analytics)
                                 .disabled(locked)
