@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Please provide as much detail as possible so the issue can be reproduced and fixed.
+        For security issues, [report privately](https://github.com/leifiyoo/catalyst/security/advisories/new).
 
   - type: checkboxes
     id: checks
@@ -15,8 +15,6 @@ body:
       label: Before submitting
       options:
         - label: I searched for existing issues and could not find a duplicate.
-          required: true
-        - label: I am using the latest available version of Catalyst.
           required: true
 
   - type: textarea
@@ -90,6 +88,7 @@ body:
         - Vanilla
         - Paper
         - Fabric
+        - Purpur
         - Forge
         - NeoForge
         - Other

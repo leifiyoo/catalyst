@@ -1,7 +1,6 @@
-<h1>
-  <img src="resources/logo-dashboard.png" width="36" height="36" alt="" valign="middle" />
-  Catalyst
-</h1>
+<img src="resources/icon.png" width="96" height="96" alt="Catalyst logo">
+
+# Catalyst
 
 [![Release](https://img.shields.io/github/v/release/leifiyoo/catalyst?style=flat&colorA=000000&colorB=000000)](https://github.com/leifiyoo/catalyst/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-000000?style=flat&colorA=000000&colorB=000000)](LICENSE)
@@ -47,6 +46,10 @@ bach build --strict
 ```
 
 The [Release workflow](.github/workflows/bach-release.yml) publishes the installer and `latest.json` together. Use `dry_run` to build both without publishing.
+
+## Community
+
+[Get help](SUPPORT.md) · [Contribute](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md)
 
 ## License
 
