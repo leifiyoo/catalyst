@@ -1,7 +1,6 @@
-#:schema https://raw.githubusercontent.com/usebach/bach/main/schema/bach.schema.json
-# bach.toml: how Bach builds the Catalyst installer.
-# Build with `bach build` after `npm run build` and the unpacked app in dist/win-unpacked.
-# Every setting: https://github.com/usebach/bach/blob/main/docs/config.md
+#:schema https://raw.githubusercontent.com/usebach/bach-installer/v0.11.5/schema/bach.schema.json
+# Stage the Windows release files in dist/native, then run `bach build`.
+# Config reference: https://usebach.app/docs/reference/config/overview
 
 [app]
 name = "Catalyst"
@@ -15,17 +14,18 @@ executable = "catalyst.exe"
 icon = "build/icon.ico"
 
 [files]
-# Everything in this folder is installed. Built with `npm run build:unpack`.
-source = "dist/win-unpacked"
+# The executable and the Bach-managed installation marker.
+source = "dist/native"
 
 [updates]
 # Installed copies check this repo's GitHub releases and update themselves.
 github = "leifiyoo/catalyst"
+auto = true
 
 [installer]
-# The Catalyst logo on the install page.
-logo = "resources/logoonly.png"
-accent = "#4b9b68"
+# Prefilter at 2× Bach's 56 px logo slot.
+logo = "resources/logo-installer.png"
+accent = "#dfa49e"
 desktop_shortcut = true
 start_menu_shortcut = "always"
 open_button = true

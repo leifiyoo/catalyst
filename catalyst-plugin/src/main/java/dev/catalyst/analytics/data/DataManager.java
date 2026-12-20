@@ -362,7 +362,7 @@ public class DataManager {
             serverStats.put("uniquePlayers", new ArrayList<>(uniquePlayers));
             saveJson("server_stats.json", serverStats);
 
-            // Write combined analytics.json for Electron app to read
+            // Write combined analytics.json for the desktop app.
             writeCombinedAnalyticsJson();
             dirty = false;
         } catch (Exception e) {
@@ -378,7 +378,7 @@ public class DataManager {
     }
 
     /**
-     * Writes a single combined analytics.json file that the Catalyst Electron app
+     * Writes a single combined analytics.json file that the Catalyst desktop app
      * reads directly from the filesystem. No API needed.
      */
     private void writeCombinedAnalyticsJson() {

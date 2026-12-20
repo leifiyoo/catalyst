@@ -44,14 +44,6 @@ body:
       required: false
 
   - type: textarea
-    id: user-experience
-    attributes:
-      label: Expected user experience
-      description: Describe the flow, settings, buttons, or messages the user should see.
-    validations:
-      required: false
-
-  - type: textarea
     id: additional-context
     attributes:
       label: Additional context
