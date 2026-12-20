@@ -10,8 +10,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 /**
  * CatalystAnalytics — Lightweight analytics plugin for Catalyst server manager.
  * Collects server statistics asynchronously and writes them to a JSON file
- * that the Catalyst Electron app reads directly from the filesystem.
- * No HTTP API, no external connections needed.
+ * that the Catalyst desktop app reads directly from the filesystem.
  */
 public class CatalystAnalyticsPlugin extends JavaPlugin {
 
@@ -82,7 +81,7 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
             playerCountCollector.start();
         }
 
-        // Schedule periodic async data saving (writes analytics.json for Electron app)
+        // Schedule periodic async saves for the desktop app.
         int saveIntervalSeconds = getConfig().getInt("data.save-interval-seconds", 30);
         long saveIntervalTicks = saveIntervalSeconds * 20L;
         Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> dataManager.saveAll(), saveIntervalTicks, saveIntervalTicks);

@@ -314,7 +314,7 @@ fn extract(archive: &Path, destination: &Path) -> Result<()> {
                 |c| matches!(c, Component::Normal(name) if !name.to_string_lossy().contains(':'))
             ),
             "Unsafe Java ZIP entry name: {}",
-            entry.name()
+            path.display()
         );
         ensure!(
             entry

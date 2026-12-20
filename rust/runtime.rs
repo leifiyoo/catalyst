@@ -614,7 +614,7 @@ fn stdout(app: &App, id: &str, instance: &Instance, state: &mut State, raw: &str
 }
 
 fn supervise(app: &Arc<App>, id: &str, instance: &Instance, mut child: Child, plugins: bool) {
-    let mut system = System::new();
+    let mut system = System::new().ok();
     let pid = Pid::from_u32(child.id());
     let mut next_memory = Instant::now();
     let mut next_stats = next_memory + STATS_INTERVAL;
@@ -645,9 +645,10 @@ fn supervise(app: &Arc<App>, id: &str, instance: &Instance, mut child: Child, pl
             Phase::Running => {
                 if now >= next_memory {
                     next_memory = now + MEMORY_INTERVAL;
-                    if state
-                        .last_memory_report
-                        .is_none_or(|last| now.duration_since(last) >= MEMORY_INTERVAL)
+                    if let Some(system) = &mut system
+                        && state
+                            .last_memory_report
+                            .is_none_or(|last| now.duration_since(last) >= MEMORY_INTERVAL)
                     {
                         system.refresh_processes_specifics(
                             ProcessesToUpdate::Some(&[pid]),

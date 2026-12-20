@@ -113,13 +113,16 @@ fn unpack(path: &Path, destination: &Path) -> Result<ManifestServer> {
             !entry.is_symlink(),
             "Linked archive entries are not supported"
         );
-        let name = path_name(entry.name(), directory)?;
+        let raw_name = entry
+            .name()
+            .context("Invalid filename in server export archive")?;
+        let name = path_name(&raw_name, directory)?;
         ensure!(
             seen.insert(name.to_lowercase()),
             "Duplicate path in server export archive"
         );
         if name == MANIFEST {
-            ensure!(entry.name() == MANIFEST, "Invalid server manifest path");
+            ensure!(raw_name == MANIFEST, "Invalid server manifest path");
             continue;
         }
         ensure!(

@@ -23,7 +23,7 @@ Upgrading from Electron? Close the old app first. Catalyst reads its existing se
 
 ## Development
 
-Install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, and CMake. The repository pins Rust 1.100. You don't need Node.js.
+Install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, and CMake. The repository pins Rust 1.100.1. You don't need Node.js.
 
 ```shell
 cargo run --locked -- --data-dir scratch-catalyst-data

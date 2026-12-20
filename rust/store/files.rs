@@ -44,7 +44,7 @@ pub(super) fn traversable(entry: &DirEntry) -> bool {
         return false;
     }
     #[cfg(windows)]
-    if entry.metadata().is_ok_and(|metadata| is_link(&metadata)) {
+    if fs::symlink_metadata(entry.path()).is_ok_and(|metadata| is_link(&metadata)) {
         return false;
     }
     true

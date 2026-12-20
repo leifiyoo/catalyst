@@ -1,7 +1,6 @@
 # CatalystAnalytics Configuration
 # ================================
-# This plugin writes analytics data to a JSON file that the
-# Catalyst Electron app reads directly. No API or network needed.
+# Catalyst reads analytics data from the local analytics.json file.
 
 # Data settings
 data:

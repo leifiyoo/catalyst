@@ -382,9 +382,10 @@ fn delete_server(app: &Arc<App>, id: &str) -> Result<Value> {
 }
 
 pub(crate) fn system_memory() -> (u64, u64) {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    let total = system.total_memory() / (1024 * 1024);
+    let total = sysinfo::System::new().map_or(0, |mut system| {
+        system.refresh_memory();
+        system.total_memory() / (1024 * 1024)
+    });
     (
         total,
         (total * 4 / 5).min(total.saturating_sub(1024)).max(512),

@@ -255,7 +255,7 @@ pub(super) fn write_zip(
             }
             #[cfg(windows)]
             if entry.file_type().is_dir()
-                && entry.metadata().is_ok_and(|metadata| is_link(&metadata))
+                && fs::symlink_metadata(entry.path()).is_ok_and(|metadata| is_link(&metadata))
             {
                 return false;
             }
@@ -271,10 +271,10 @@ pub(super) fn write_zip(
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if is_link(&metadata) {
+        if !metadata.is_file() || is_link(&metadata) {
             continue;
         }
         total_bytes += metadata.len();
@@ -382,12 +382,9 @@ pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
     let mut archive = ZipArchive::new(File::open(path)?)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let output = incoming.join(restore_relative(entry.name())?);
-        ensure!(
-            !entry.is_symlink(),
-            "Symbolic link in backup: {}",
-            entry.name()
-        );
+        let name = entry.name().context("Invalid filename in backup")?;
+        let output = incoming.join(restore_relative(&name)?);
+        ensure!(!entry.is_symlink(), "Symbolic link in backup: {name}");
         if entry.is_dir() {
             fs::create_dir_all(output)?;
         } else {

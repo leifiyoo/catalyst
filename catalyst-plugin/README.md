@@ -1,62 +1,28 @@
-# CatalystAnalytics Plugin
+# CatalystAnalytics
 
-A lightweight Minecraft server analytics plugin built for the [Catalyst](https://github.com/leifiyoo/catalyst) server manager.
+CatalystAnalytics records player activity, TPS, memory, and server events. [Catalyst](../README.md) reads the results from `plugins/CatalystAnalytics/data/analytics.json`. The plugin does not start an HTTP API.
 
-## What it does
+## Compatibility
 
-CatalystAnalytics collects real-time server statistics and exposes them via a built-in REST API that the Catalyst desktop app reads to display analytics dashboards. Tracked data includes:
+- Catalyst installs the bundled JAR on **Paper** and **Purpur**. Vanilla, Fabric, Forge, and NeoForge servers do not load this Bukkit plugin.
+- The plugin needs **Java 17 or newer**, even though the Bukkit descriptor uses API version 1.13. Older server installations using Java 8, 11, or 16 cannot load it. Use [the Java version recommended for your Paper release](https://docs.papermc.io/paper/getting-started/#requirements).
+- Client brands such as Vanilla, Fabric, Forge, or Lunar are recorded when the server receives that information. A brand is client-reported, not a verified identity. When ViaVersion runs on the same server, Analytics uses its reported Java protocol version; otherwise the displayed version falls back to the server's version.
+- Geyser/Floodgate can bridge Bedrock clients to a Java server, but CatalystAnalytics does not identify their Bedrock version separately. The plugin does not allow clients from otherwise incompatible versions to connect.
 
-- **Player activity** — joins, leaves, play time, new vs. returning players
-- **Performance** — TPS history, memory usage over time
-- **Player stats** — deaths, kills, blocks placed/broken, chat messages, commands
-- **Geolocation** — approximate country/region of connecting players (via free IP API)
-- **Client info** — Minecraft client version and brand
-- **Peak hours** — hourly join distribution
+## Use in Catalyst
 
-All data is persisted as JSON files inside the plugin's `data/` folder and automatically cleaned up based on a configurable retention period.
+Enable Analytics for a Paper or Purpur server and start it. Catalyst copies the bundled JAR into the server's `plugins/` folder. Open **Analytics** once the server is running; no API port or key is needed.
 
-## Auto-installation
+The plugin saves to JSON every 30 seconds by default and retains detailed history for 30 days. Change collection intervals and tracking in `plugins/CatalystAnalytics/config.yml`. IP geolocation is off unless enabled. See [the default configuration](src/main/resources/config.yml).
 
-When you create a new server in Catalyst with the **"Enable CatalystAnalytics"** toggle turned on (available for Paper and Purpur servers), the plugin JAR is automatically copied into the server's `plugins/` directory. The plugin is also re-verified on every server start to ensure it stays installed.
+## Build and bundle
 
-You do **not** need Java or Gradle on your machine — a pre-built JAR ships with the Catalyst app at `resources/plugins/CatalystAnalytics.jar`.
+Install JDK 25 to compile against the current Spigot API. The Gradle check also compiles against the legacy Bukkit API, and the built JAR targets Java 17.
 
-## Configuration
-
-On first run the plugin creates `plugins/CatalystAnalytics/config.yml` with sensible defaults:
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `api.port` | `7845` | HTTP API port |
-| `api.key` | `change-me-to-a-secure-key` | Bearer token for API auth |
-| `data.retention-days` | `30` | Days to keep historical data |
-| `data.save-interval-minutes` | `5` | Auto-save frequency |
-
-See [`src/main/resources/config.yml`](src/main/resources/config.yml) for the full list of options.
-
-## Connecting from Catalyst
-
-1. Start your server with the plugin installed.
-2. Open the server's **Analytics** tab in Catalyst.
-3. Enter the API port and key (defaults are pre-filled).
-4. Click **Connect** — the dashboard will auto-refresh every 30 seconds.
-
-## Building from source
-
-If you want to rebuild the JAR yourself:
-
-```bash
+```powershell
 cd catalyst-plugin
-./gradlew jar
+.\gradlew.bat check jar
+Copy-Item build/libs/CatalystAnalytics.jar ../resources/plugins/CatalystAnalytics.jar
 ```
 
-The output JAR will be at `build/libs/CatalystAnalytics-1.0.0.jar`.
-
-Requires **Java 17+**.
-
-## Supported server software
-
-- Paper 1.13+
-- Purpur 1.13+
-
-Vanilla and Fabric servers do not support Bukkit plugins and are not compatible.
+On Linux or macOS, use `./gradlew check jar` and `cp` instead. Rebuild the desktop app after replacing the bundled JAR.
