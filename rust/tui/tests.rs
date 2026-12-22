@@ -494,6 +494,42 @@ fn a_late_search_result_does_not_replace_a_newer_page() {
 }
 
 #[test]
+fn a_late_answer_does_not_replace_a_newer_one() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    tui.files_enter();
+    let late = tui.test_jobs.as_mut().unwrap().pop_front().unwrap();
+    complete(
+        &mut tui,
+        "listServerFiles",
+        Ok(json!([{"name": "new.txt"}])),
+    );
+    (late.2)(&mut tui, Ok(json!([{"name": "old.txt"}])));
+    let shown = screen(&mut tui, 100, 24);
+    assert!(shown.contains("new.txt") && !shown.contains("old.txt"));
+}
+
+#[test]
+fn polling_waits_for_the_previous_answer() {
+    let (_dir, mut tui) = tui();
+    for (polled, jobs) in [
+        (Tab::Overview, 2),
+        (Tab::Console, 1),
+        (Tab::Files, 1),
+        (Tab::Backups, 1),
+    ] {
+        tab(&mut tui, polled);
+        for _ in 0..2 {
+            tui.server.as_mut().unwrap().poll_now();
+            tui.server_tick();
+        }
+        assert_eq!(pending(&tui), jobs, "{polled:?}");
+        tui.test_jobs.as_mut().unwrap().clear();
+    }
+}
+
+#[test]
 fn a_proposed_file_is_shown_before_it_is_approved() {
     let (_dir, mut tui) = tui();
     tui.assistant_enter(Some("test".into()));

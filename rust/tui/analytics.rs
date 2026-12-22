@@ -36,7 +36,11 @@ fn series(data: &Value, key: &str, field: &str) -> Vec<u64> {
 impl Tui {
     pub fn analytics_enter(&mut self) {
         let id = self.sid();
-        self.run("getAnalyticsData", json!([id.clone()]), move |t, r| {
+        if let Some(s) = &mut self.server {
+            s.analytics.loaded = false;
+            s.analytics.error = None;
+        }
+        self.load("getAnalyticsData", json!([id.clone()]), move |t, r| {
             if let Some(s) = t.server.as_mut().filter(|s| s.id == id) {
                 s.analytics.loaded = true;
                 match r {

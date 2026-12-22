@@ -109,6 +109,12 @@ impl ServerView {
         }
     }
 
+    #[cfg(test)]
+    pub fn poll_now(&mut self) {
+        let due = Instant::now() - Duration::from_secs(5);
+        (self.polled, self.console.polled, self.backups.polled) = (due, due, due);
+    }
+
     pub fn typing(&self) -> bool {
         match self.tab {
             Tab::Console => true,
@@ -155,7 +161,7 @@ impl Tui {
 
     pub fn server_enter(&mut self) {
         let id = self.sid();
-        self.run("getServerDiskUsage", json!([id.clone()]), {
+        self.load("getServerDiskUsage", json!([id.clone()]), {
             let id = id.clone();
             move |t, r| {
                 if let (Ok(value), Some(s)) = (r, t.server.as_mut().filter(|s| s.id == id)) {
@@ -163,7 +169,7 @@ impl Tui {
                 }
             }
         });
-        self.run("getServerProperties", json!([id.clone()]), move |t, r| {
+        self.load("getServerProperties", json!([id.clone()]), move |t, r| {
             if let (Ok(Value::Array(props)), Some(s)) =
                 (r, t.server.as_mut().filter(|s| s.id == id))
             {
@@ -178,7 +184,7 @@ impl Tui {
 
     fn poll_stats(&mut self) {
         let id = self.sid();
-        self.run("getServerStats", json!([id.clone()]), {
+        self.load("getServerStats", json!([id.clone()]), {
             let id = id.clone();
             move |t, r| {
                 if let (Ok(value), Some(s)) = (r, t.server.as_mut().filter(|s| s.id == id)) {
@@ -186,7 +192,7 @@ impl Tui {
                 }
             }
         });
-        self.run("getNgrokStatus", json!([id.clone()]), move |t, r| {
+        self.load("getNgrokStatus", json!([id.clone()]), move |t, r| {
             if let (Ok(value), Some(s)) = (r, t.server.as_mut().filter(|s| s.id == id)) {
                 s.tunnel = value;
             }
@@ -226,7 +232,15 @@ impl Tui {
             return;
         };
         let tab = server.tab;
-        if server.polled.elapsed() > Duration::from_millis(1500) {
+        // A slow disk or a hanging ngrok must not collect one more thread per poll.
+        let busy = match tab {
+            Tab::Overview => ["getServerStats", "getNgrokStatus"]
+                .iter()
+                .any(|action| self.loading(&server.id, action)),
+            Tab::Files => self.loading(&server.id, "listServerFiles"),
+            _ => false,
+        };
+        if !busy && server.polled.elapsed() > Duration::from_millis(1500) {
             if let Some(s) = self.server.as_mut() {
                 s.polled = Instant::now();
             }

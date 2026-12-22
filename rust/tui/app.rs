@@ -19,7 +19,7 @@ use ratatui::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
@@ -154,6 +154,9 @@ pub struct Tui {
     refreshed: Instant,
     refresh_state: Refresh,
     list_jobs: HashSet<(String, &'static str)>,
+    /// The newest running read per server and action.
+    loads: HashMap<(String, &'static str), u64>,
+    last_load: u64,
     ticked: Instant,
     #[cfg(test)]
     pub test_jobs: Option<std::collections::VecDeque<TestJob>>,
@@ -223,6 +226,8 @@ impl Tui {
             refreshed: Instant::now(),
             refresh_state: Refresh::Idle,
             list_jobs: HashSet::new(),
+            loads: HashMap::new(),
+            last_load: 0,
             ticked: Instant::now(),
             #[cfg(test)]
             test_jobs: Default::default(),
@@ -321,6 +326,31 @@ impl Tui {
                 }
             }
         });
+    }
+
+    /// Reads something for display. When the same is asked for again before the answer is
+    /// there, only the newest answer counts, so an old one can't overwrite it.
+    pub fn load(
+        &mut self,
+        action: &'static str,
+        args: Value,
+        done: impl FnOnce(&mut Tui, Result<Value, String>) + Send + 'static,
+    ) {
+        let key = (args[0].as_str().unwrap_or_default().to_owned(), action);
+        self.last_load += 1;
+        let load = self.last_load;
+        self.loads.insert(key.clone(), load);
+        self.run(action, args, move |t, result| {
+            if t.loads.get(&key) == Some(&load) {
+                t.loads.remove(&key);
+                done(t, result);
+            }
+        });
+    }
+
+    /// Whether a read is still running. Polling waits for it instead of piling up more.
+    pub fn loading(&self, id: &str, action: &'static str) -> bool {
+        self.loads.contains_key(&(id.to_owned(), action))
     }
 
     pub fn list_busy(&self, id: &str, list: &'static str) -> bool {

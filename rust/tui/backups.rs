@@ -17,7 +17,7 @@ pub struct BackupsTab {
     entries: Vec<Value>,
     selected: usize,
     status: Value,
-    polled: Instant,
+    pub polled: Instant,
 }
 
 impl Default for BackupsTab {
@@ -38,7 +38,7 @@ impl Tui {
 
     fn backups_load(&mut self) {
         let id = self.sid();
-        self.run("getBackups", json!([id.clone()]), move |t, r| {
+        self.load("getBackups", json!([id.clone()]), move |t, r| {
             if let (Ok(Value::Array(entries)), Some(s)) =
                 (r, t.server.as_mut().filter(|s| s.id == id))
             {
@@ -53,6 +53,9 @@ impl Tui {
 
     pub fn backups_tick(&mut self) {
         let id = self.sid();
+        if self.loading(&id, "getBackupStatus") {
+            return;
+        }
         let Some(server) = self.server.as_mut() else {
             return;
         };
@@ -60,7 +63,7 @@ impl Tui {
             return;
         }
         server.backups.polled = Instant::now();
-        self.run("getBackupStatus", json!([id.clone()]), move |t, r| {
+        self.load("getBackupStatus", json!([id.clone()]), move |t, r| {
             if let (Ok(status), Some(s)) = (r, t.server.as_mut().filter(|s| s.id == id)) {
                 let was = s.backups.status["inProgress"].as_bool() == Some(true);
                 let now = status["inProgress"].as_bool() == Some(true);

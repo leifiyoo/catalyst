@@ -24,7 +24,7 @@ pub struct Console {
     pub scroll: usize,
     /// Lines that arrived while scrolled back, to keep the text in view from moving.
     appended: usize,
-    polled: Instant,
+    pub polled: Instant,
 }
 
 impl Default for Console {
@@ -219,7 +219,7 @@ impl Tui {
         if let Some(s) = self.server.as_mut() {
             s.console.polled = Instant::now();
         }
-        self.run("getServerLogs", json!([id.clone()]), move |t, r| {
+        self.load("getServerLogs", json!([id.clone()]), move |t, r| {
             if let (Ok(lines), Some(s)) = (r, t.server.as_mut().filter(|s| s.id == id)) {
                 s.console.update_lines(parse(&lines));
             }
@@ -227,11 +227,9 @@ impl Tui {
     }
 
     pub fn console_tick(&mut self) {
-        if self
-            .server
-            .as_ref()
-            .is_some_and(|s| s.console.polled.elapsed().as_millis() > 400)
-        {
+        if self.server.as_ref().is_some_and(|s| {
+            s.console.polled.elapsed().as_millis() > 400 && !self.loading(&s.id, "getServerLogs")
+        }) {
             self.poll_logs();
         }
     }

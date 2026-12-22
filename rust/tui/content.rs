@@ -78,7 +78,7 @@ impl Tui {
             return;
         };
         let id = target.id.clone();
-        self.run(
+        self.load(
             "listModrinthInstalls",
             json!([target.id, target.kind]),
             move |t, r| {

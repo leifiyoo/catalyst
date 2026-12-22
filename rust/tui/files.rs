@@ -245,7 +245,7 @@ impl Tui {
             .as_ref()
             .map(|s| s.files.path.clone())
             .unwrap_or_default();
-        self.run(
+        self.load(
             "listServerFiles",
             json!([id.clone(), path.clone()]),
             move |t, r| {
