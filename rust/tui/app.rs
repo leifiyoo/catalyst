@@ -90,6 +90,7 @@ fn changes_files(action: &str) -> bool {
             | "copyServerFile"
             | "setServerIcon"
             | "clearServerIcon"
+            | "createServer"
             | "deleteServer"
             | "importServer"
             | "exportServer"
@@ -790,6 +791,7 @@ mod tests {
         release.send(()).unwrap();
         writes.wait(Duration::from_secs(5));
         assert_eq!(writes.active(), 0);
+        assert!(changes_files("createServer"));
         assert!(worker.join().is_err());
     }
 
