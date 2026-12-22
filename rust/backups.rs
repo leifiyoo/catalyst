@@ -451,6 +451,7 @@ pub fn tick(app: &Arc<App>) {
             return;
         }
     };
+    failures.retain(|id, _| servers.iter().any(|server| server["id"] == id.as_str()));
     for server in servers {
         // Closing Catalyst must not wait for the backups of all remaining servers.
         if app.backups.activities.lock().unwrap().closing {
@@ -705,6 +706,15 @@ mod tests {
         assert_eq!(archive::list(&root)?.len(), 1);
         tick(&app);
         assert_eq!(archive::list(&root)?.len(), 1);
+        app.backups
+            .scheduler
+            .lock()
+            .unwrap()
+            .insert("deleted".into(), Instant::now());
+        app.call("deleteServer", &json!(["test"]))?;
+        assert_eq!(app.call("getServerLogs", &json!(["test"]))?, json!([]));
+        tick(&app);
+        assert!(app.backups.scheduler.lock().unwrap().is_empty());
         Ok(())
     }
 }

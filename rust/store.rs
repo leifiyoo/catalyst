@@ -460,6 +460,7 @@ fn delete_server(app: &Arc<App>, id: &str) -> Result<Value> {
             }
             // Remove disk contents after the registry commit, outside its lock.
             drop(_lock);
+            crate::runtime::forget_logs(app, id);
             quarantine.close().context(
                 "Server was removed from the registry, but its files could not be fully deleted",
             )?;
@@ -467,6 +468,7 @@ fn delete_server(app: &Arc<App>, id: &str) -> Result<Value> {
         }
     }
     save(&app.root, &records)?;
+    crate::runtime::forget_logs(app, id);
     Ok(json!({"success": true}))
 }
 

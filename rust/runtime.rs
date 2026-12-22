@@ -310,6 +310,11 @@ pub(crate) fn log(app: &App, id: &str, text: &str, kind: &str) {
     lines.push_back(line);
 }
 
+/// Drops the console output of a deleted server.
+pub(crate) fn forget_logs(app: &App, id: &str) {
+    app.runtime.logs.lock().unwrap().remove(id);
+}
+
 fn status(
     app: &App,
     id: &str,
