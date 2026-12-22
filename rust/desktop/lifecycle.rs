@@ -82,7 +82,8 @@ impl Desktop {
                 server
                     .overview
                     .update(cx, |view, cx| view.set_server(record, cx));
-            } else if self.registry.read(cx).error.is_none() {
+            } else if self.registry.read(cx).error.is_none() && !server.dirty(cx) {
+                // Unsaved edits stay on screen, so their text can still be copied.
                 self.server = None;
                 if self.page == Page::Server {
                     self.set_page(Page::Servers, cx);
