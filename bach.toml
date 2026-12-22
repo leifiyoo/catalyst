@@ -4,7 +4,7 @@
 
 [app]
 name = "Catalyst"
-version = "2.1.0"
+version = "2.2.0"
 publisher = "leifiyoo"
 description = "A desktop manager for Minecraft servers."
 website = "https://github.com/leifiyoo/catalyst"
