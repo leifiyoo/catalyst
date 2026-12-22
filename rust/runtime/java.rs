@@ -203,6 +203,9 @@ fn compatible(installed: u32, required: u32) -> bool {
     }
 }
 
+/// A JDK is about 200 MB; the limit only stops a broken download from filling the disk.
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
     Discovering,
@@ -264,7 +267,7 @@ fn install_managed(
         .timeout(Duration::from_secs(600))
         .send()?
         .error_for_status()?;
-    util::download_response(response, &archive, |bytes, total| {
+    util::download_response(response, &archive, MAX_ARCHIVE_BYTES, |bytes, total| {
         let percent = total.filter(|&total| total != 0).map_or(0.0, |total| {
             (100.0 * bytes as f64 / total as f64).min(100.0)
         });

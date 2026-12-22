@@ -192,6 +192,9 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// No server jar comes close to this. It only stops a broken download from filling the disk.
+const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
 pub fn download(
     app: &App,
     url: &str,
@@ -204,29 +207,45 @@ pub fn download(
         "The download URL isn't a web address"
     );
     let response = app.http.get(url).timeout(Duration::from_secs(900)).send()?;
-    download_response(response, dest, progress)
+    download_response(response, dest, MAX_DOWNLOAD_BYTES, progress)
 }
 
 pub fn download_response(
     response: reqwest::blocking::Response,
     dest: &Path,
+    limit: u64,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    let response = response.error_for_status()?;
+    let size = response.content_length();
+    save_download(response, size, dest, limit, progress)
+}
+
+fn save_download(
+    mut input: impl Read,
+    size: Option<u64>,
+    dest: &Path,
+    limit: u64,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<()> {
-    let mut response = response.error_for_status()?;
+    ensure!(
+        size.is_none_or(|size| size <= limit),
+        "The download is too large"
+    );
     let parent = dest
         .parent()
         .context("The download has no destination folder")?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     let mut buffer = vec![0_u8; 64 * 1024];
-    let size = response.content_length();
     let mut written = 0;
     progress(written, size);
     loop {
-        let read = response.read(&mut buffer)?;
+        let read = input.read(&mut buffer)?;
         if read == 0 {
             break;
         }
+        ensure!(written + read as u64 <= limit, "The download is too large");
         file.write_all(&buffer[..read])?;
         written += read as u64;
         progress(written, size);
@@ -256,6 +275,20 @@ mod tests {
             assert_eq!(parse_df(table), Some(600 * 1024));
             assert_eq!(parse_df("no numbers here"), None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_download_past_its_limit_leaves_no_file_behind() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("server.jar");
+        let save = |size, limit| save_download(&[7_u8; 100][..], size, &dest, limit, |_, _| {});
+        assert!(save(None, 99).is_err());
+        assert!(save(Some(100), 99).is_err());
+        assert!(save(Some(101), 200).is_err());
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        save(Some(100), 100)?;
+        assert_eq!(fs::read(&dest)?.len(), 100);
         Ok(())
     }
 

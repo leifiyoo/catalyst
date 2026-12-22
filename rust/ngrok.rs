@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Child, Stdio},
@@ -39,6 +39,8 @@ struct Tunnel {
 }
 
 const BINARY: &str = if cfg!(windows) { "ngrok.exe" } else { "ngrok" };
+/// The ngrok agent is about 30 MB; this only stops a broken download from filling the disk.
+const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn binary(app: &App) -> PathBuf {
@@ -95,7 +97,7 @@ fn install(app: &App, publish_progress: bool) -> Result<()> {
         "Ngrok downloads must use HTTPS"
     );
     let mut last = None;
-    util::download_response(response, &zip_path, |bytes, total| {
+    util::download_response(response, &zip_path, MAX_BINARY_BYTES, |bytes, total| {
         if !publish_progress {
             return;
         }
@@ -118,7 +120,10 @@ fn install(app: &App, publish_progress: bool) -> Result<()> {
         "Invalid ngrok executable entry"
     );
     let staged = staging.path().join(BINARY);
-    io::copy(&mut entry, &mut fs::File::create(&staged)?)?;
+    let mut output = fs::File::create(&staged)?;
+    let size = io::copy(&mut (&mut entry).take(MAX_BINARY_BYTES + 1), &mut output)?;
+    ensure!(size <= MAX_BINARY_BYTES, "The ngrok download is too large");
+    drop(output);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

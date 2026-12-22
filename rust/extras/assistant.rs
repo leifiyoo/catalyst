@@ -7,7 +7,14 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, fmt::Write, fs, io::ErrorKind, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    fmt::Write,
+    fs,
+    io::{ErrorKind, Read},
+    sync::Arc,
+    time::Duration,
+};
 
 const SETTINGS: &str = "ai_assistant_settings.json";
 /// What the assistant knows about Catalyst itself, so it can point people around.
@@ -22,6 +29,7 @@ and Settings (name, icon, memory, Java, automatic backups, export, delete). \
 Most plugin changes need a server restart or the plugin's reload command. Players connect with the address shown on Overview; \
 friends outside the home network need a tunnel (Settings > Connectivity) or port forwarding.";
 const MAX_MESSAGES: usize = 16;
+const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 80;
 const MAX_LOG_BYTES: usize = 24 * 1024;
 const ACTION_PROPERTIES: &[&str] = &[
@@ -628,7 +636,12 @@ fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<S
         .send()
         .map_err(reqwest::Error::without_url)?;
     let status = response.status();
-    let body = response.text().map_err(reqwest::Error::without_url)?;
+    let mut body = Vec::new();
+    response
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut body)
+        .context("The provider's answer was cut off.")?;
+    let body = String::from_utf8_lossy(&body);
     let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "error": body }));
     if !status.is_success() {
         let error = payload["error"]

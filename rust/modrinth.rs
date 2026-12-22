@@ -15,6 +15,8 @@ use std::{
 
 const API: &str = "https://api.modrinth.com/v2/";
 const UA: &str = "Catalyst/1.0 (Modrinth API)";
+/// No plugin or mod comes close to this. A longer file is cut off and fails its digest check.
+const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(300);
 /// One install, update or removal at a time, downloads included.
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
@@ -458,7 +460,7 @@ fn download(app: &App, file: &Value, dest: &Path) -> Result<()> {
     let response = app.http.get(url).send()?.error_for_status()?;
     anyhow::ensure!(allowed(response.url()), "Modrinth downloads must use HTTPS");
     let file = fs::File::create(dest)?;
-    digest.copy(response, &file)?;
+    digest.copy(response.take(MAX_FILE_BYTES), &file)?;
     // The old jar is deleted once this one is in place, so it has to be on disk by then.
     file.sync_all()?;
     Ok(())
