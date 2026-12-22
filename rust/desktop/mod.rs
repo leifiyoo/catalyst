@@ -3,6 +3,7 @@ mod analytics;
 mod assets;
 mod block_icon;
 mod catalog;
+mod closing;
 mod console;
 mod dashboard;
 pub mod design;
@@ -164,6 +165,8 @@ struct Desktop {
     hide_addresses: bool,
     ask_close: bool,
     closing: bool,
+    /// The servers that ran when closing began; the closing screen lists them.
+    closing_servers: Vec<String>,
     close_check: bool,
     close_prompt: bool,
     session_hold: Option<&'static str>,
@@ -280,6 +283,7 @@ impl Desktop {
             hide_addresses,
             ask_close: true,
             closing: false,
+            closing_servers: Vec::new(),
             close_check: false,
             close_prompt: false,
             session_hold: None,
