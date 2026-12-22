@@ -38,6 +38,7 @@ public class AnalyticsDataTest {
             damagedFileIsKept(root, config);
             sessionsAcrossRestart(root, config);
             addressesExpire(root, config);
+            countersFromSeveralThreads(root, config);
         } finally {
             try (var paths = Files.walk(root)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -224,6 +225,27 @@ public class AnalyticsDataTest {
         config.set("tracking.track-geolocation", false);
         data.cleanupOldData();
         expect(data.getCachedGeo("192.0.2.1") == null, "Disabling geolocation should remove stored addresses.");
+    }
+
+    private static void countersFromSeveralThreads(Path root, YamlConfiguration config) throws Exception {
+        Path folder = root.resolve("threads");
+        DataManager data = manager(folder, config);
+        data.recordJoin("test-player", "Test");
+        Thread[] threads = new Thread[4];
+        for (int i = 0; i < threads.length; i++) {
+            threads[i] = new Thread(() -> {
+                for (int n = 0; n < 20_000; n++) {
+                    data.recordKill("test-player");
+                    data.recordCommand("test-player");
+                }
+            });
+            threads[i].start();
+        }
+        for (Thread thread : threads) thread.join();
+        data.saveAll();
+        JsonObject saved = player(readSnapshot(folder.resolve("analytics.json")));
+        expect(saved.get("kills").getAsInt() == 80_000 && saved.get("commandsExecuted").getAsInt() == 80_000,
+                "Events from several threads should all be counted.");
     }
 
     private static void intervalsAndBrands() {
