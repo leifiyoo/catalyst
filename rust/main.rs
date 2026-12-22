@@ -4,7 +4,11 @@ mod desktop;
 
 use anyhow::{Context, Result, bail};
 use catalyst::{App, util};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::PathBuf,
+};
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
@@ -53,10 +57,18 @@ fn run() -> Result<()> {
         .truncate(false)
         .open(app.root().join("catalyst.lock"))?;
     lock.try_lock().context("Catalyst is already using this data folder. Switch to the open window or choose another folder.")?;
-    let settings = util::read_json(&app.root().join("desktop.json")).unwrap_or_default();
-    let result = desktop::launch(app.clone(), settings);
+    let preferences = app.root().join("desktop.json");
+    let settings = util::read_json(&preferences).unwrap_or_else(|_| {
+        // The next change saves over the file, so keep one that can't be read.
+        if preferences.exists() {
+            let _ = fs::copy(&preferences, preferences.with_extension("json.damaged"));
+        }
+        Default::default()
+    });
+    // Save the worlds and stop the servers even if the interface crashes.
+    let result = catch_unwind(AssertUnwindSafe(|| desktop::launch(app.clone(), settings)));
     app.shutdown();
-    result?;
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
     if let Err(error) = app.apply_queued_update() {
         rfd::MessageDialog::new()
             .set_title("Catalyst couldn't start the update")

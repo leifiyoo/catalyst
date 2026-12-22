@@ -3,7 +3,7 @@ use super::*;
 impl Files {
     pub(super) fn render_editor(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let p = Palette::of(cx);
-        let ready = self.browse_ready();
+        let ready = self.ready();
         let shell = column().gap(px(Metrics::TITLE_GAP)).min_h_0().min_w_0();
         let Some(editor) = &self.editor else {
             return shell
@@ -64,7 +64,7 @@ impl Files {
             .bg(p.inset)
             .rounded(px(Metrics::FIELD_RADIUS))
             .aria_label("File contents")
-            .readonly(!self.ready());
+            .readonly(!ready);
         let input = if wide {
             input.h(relative(1.))
         } else {
@@ -104,6 +104,12 @@ impl Files {
                     .as_ref()
                     .map(|message| error(message.clone(), cx)),
             )
+            .when(editor.lossy, |el| {
+                el.child(error(
+                    "Some characters in this file couldn't be read. If it isn't UTF-8 text, it can't be saved here.",
+                    cx,
+                ))
+            })
             .when(too_large, |el| {
                 el.child(error("File must be 2 MB or smaller to save.", cx))
             })

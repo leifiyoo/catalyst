@@ -168,7 +168,10 @@ impl Assistant {
                 cx,
             )),
             ActionState::Failed => body.child(failure(
-                "Couldn’t confirm the change. Check the target server before trying again.",
+                proposal.problem.clone().unwrap_or_else(|| {
+                    "Couldn’t confirm the change. Check the target server before trying again."
+                        .into()
+                }),
                 cx,
             )),
             ActionState::Rejected => body.child(muted("Rejected. No change was made.", cx)),

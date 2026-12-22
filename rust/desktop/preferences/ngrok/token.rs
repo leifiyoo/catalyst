@@ -63,7 +63,7 @@ impl Ngrok {
                 typography(TypeRole::Body)
                     .text_color(Palette::of(cx).muted)
                     .child(if save {
-                        "Catalyst verifies the authtoken before saving it."
+                        "Catalyst checks the authtoken format locally. ngrok checks your account when you start sharing."
                     } else {
                         "You’ll need another authtoken before starting new public tunnels."
                     }),
@@ -165,7 +165,7 @@ impl Ngrok {
                 return;
             }
             let args = json!([key]);
-            self.dialog_status = Some("Validating authtoken");
+            self.dialog_status = Some("Checking authtoken format");
             run(
                 self.app.clone(),
                 "validateNgrokAuthtoken",
@@ -178,7 +178,7 @@ impl Ngrok {
                     } else {
                         this.dialog_status = None;
                         this.dialog_error = Some(
-                            "Couldn’t verify the authtoken. Check it in the ngrok dashboard and check your connection.",
+                            "The local format check failed. Copy the authtoken from your ngrok dashboard and try again.",
                         );
                         cx.notify();
                     }

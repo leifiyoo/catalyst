@@ -17,6 +17,8 @@ impl Desktop {
             });
         }
         self.page = page;
+        // An old error must not follow the user around the app.
+        self.closing_error = None;
         let (route, title, id) = match page {
             Page::Dashboard => ("/".into(), "Dashboard", None),
             Page::Servers => ("/servers".into(), "Servers", None),
@@ -65,18 +67,24 @@ impl Desktop {
         {
             return;
         }
-        let Some(place) = self.history.step(back) else {
+        let records = &self.registry.read(cx).records;
+        self.history.skip(back, |place| {
+            place
+                .server
+                .as_ref()
+                .is_none_or(|id| records.iter().any(|record| text(record, "id") == id))
+        });
+        let Some(place) = self.history.peek(back).cloned() else {
             return;
         };
-        self.history.replaying = true;
-        match &place.server {
-            Some(id) if place.page == Page::Server => {
-                self.open_server(id, false, w, cx);
-                self.tab(place.tab, w, cx);
-            }
-            _ => self.navigate(place.page, w, cx),
+        if let Some(id) = place.server.clone() {
+            self.open_server_to(&id, false, Some((back, place)), false, w, cx);
+        } else {
+            self.history.step(back);
+            self.history.replaying = true;
+            self.navigate(place.page, w, cx);
+            self.history.replaying = false;
         }
-        self.history.replaying = false;
     }
 
     pub(super) fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -96,7 +104,23 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing {
+        self.open_server_to(id, start, None, false, w, cx);
+    }
+
+    fn open_server_to(
+        &mut self,
+        id: &str,
+        start: bool,
+        replay: Option<(bool, history::Place)>,
+        discard: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing
+            || replay
+                .as_ref()
+                .is_some_and(|(back, place)| self.history.peek(*back) != Some(place))
+        {
             return;
         }
         if self
@@ -108,11 +132,12 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if self
-            .server
-            .as_ref()
-            .is_some_and(|s| s.id != id && s.dirty(cx))
+        if !discard
+            && let Some(server) = &self.server
+            && server.id != id
+            && server.dirty(cx)
         {
+            let original = server.id.clone();
             let id = id.to_owned();
             let this = cx.weak_entity();
             confirm(
@@ -123,8 +148,13 @@ impl Desktop {
                 "Discard changes",
                 move |w, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.server = None;
-                        this.open_server(&id, start, w, cx);
+                        if this
+                            .server
+                            .as_ref()
+                            .is_some_and(|server| server.id == original)
+                        {
+                            this.open_server_to(&id, start, replay.clone(), true, w, cx);
+                        }
                     });
                 },
             );
@@ -143,12 +173,19 @@ impl Desktop {
             };
             self.server_transition = Default::default();
             self.server = Some(Server::new(&self.service, &record, w, cx));
-        } else if self.page != Page::Server
+        } else if replay.is_none()
+            && self.page != Page::Server
             && let Some(server) = &mut self.server
             && !server.admin.read(cx).mutating()
         {
             // Coming back to a server always starts on its overview.
             server.tab = Tab::Overview;
+        }
+        if let Some((back, place)) = replay {
+            if !self.select_tab(place.tab, w, cx) {
+                return;
+            }
+            self.history.step(back);
         }
         self.set_page(Page::Server, cx);
         if start && let Some(server) = &self.server {
@@ -157,14 +194,20 @@ impl Desktop {
     }
 
     pub(super) fn tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(server) = &mut self.server else {
-            return;
-        };
-        if server.admin.read(cx).mutating() && tab != Tab::Settings {
-            return;
+        if self.select_tab(tab, w, cx) {
+            self.set_page(Page::Server, cx);
         }
+    }
+
+    fn select_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(server) = &mut self.server else {
+            return false;
+        };
         if server.tab == tab {
-            return;
+            return true;
+        }
+        if server.admin.read(cx).mutating() && tab != Tab::Settings {
+            return false;
         }
         self.server_transition
             .to(if (tab as usize) > (server.tab as usize) {
@@ -186,7 +229,7 @@ impl Desktop {
             Tab::Settings => server.guards(cx),
             _ => {}
         }
-        self.set_page(Page::Server, cx);
+        true
     }
 
     pub(super) fn ensure_analytics(&mut self, w: &mut Window, cx: &mut Context<Self>) {

@@ -32,7 +32,7 @@ pub(super) struct Overview {
     record: Value,
     input: Entity<InputState>,
     _input: Subscription,
-    logs: Vec<Value>,
+    logs: Vec<console::Line>,
     stats: Value,
     props: Value,
     tunnel: Value,
@@ -130,7 +130,7 @@ impl Overview {
         {
             self.seen = rev;
             self.reading = true;
-            run(
+            service::refresh(
                 self.service.clone(),
                 "getServerLogs",
                 json!([self.id]),
@@ -139,6 +139,11 @@ impl Overview {
                 |this, result, _, _| {
                     this.reading = false;
                     if let Ok(Value::Array(logs)) = result {
+                        let logs: Vec<_> = logs.iter().map(console::Line::new).collect();
+                        // Output of another server wakes this console too.
+                        if this.logs == logs {
+                            return false;
+                        }
                         // Follow new output only while the reader is at the bottom, so
                         // scrolling up to read or select isn't yanked away.
                         let following = this.logs.is_empty()
@@ -147,7 +152,9 @@ impl Overview {
                         if following {
                             this.scroll.scroll_to_bottom();
                         }
+                        return true;
                     }
+                    false
                 },
             );
         }
@@ -185,7 +192,7 @@ impl Overview {
             .is_none_or(|last| online && last.elapsed() > Duration::from_secs(3))
         {
             self.last_sample = Some(Instant::now());
-            run(
+            service::refresh(
                 self.service.clone(),
                 "getServerStats",
                 json!([self.id]),
@@ -193,7 +200,9 @@ impl Overview {
                 cx,
                 |this, result, _, _| {
                     if let Ok(v) = result {
-                        if text(&this.record, "status") == "Online" {
+                        let online = text(&this.record, "status") == "Online";
+                        let changed = online || this.stats != v;
+                        if online {
                             let history = Rc::make_mut(&mut this.history);
                             if history.len() == 60 {
                                 history.pop_front();
@@ -204,19 +213,23 @@ impl Overview {
                             );
                         }
                         this.stats = v;
+                        return changed;
                     }
+                    false
                 },
             );
-            run(
+            service::refresh(
                 self.service.clone(),
                 "getNgrokStatus",
                 json!([self.id]),
                 w,
                 cx,
-                |this, result, _, _| {
-                    if let Ok(v) = result {
+                |this, result, _, _| match result {
+                    Ok(v) if this.tunnel != v => {
                         this.tunnel = v;
+                        true
                     }
+                    _ => false,
                 },
             );
         }
@@ -230,6 +243,17 @@ impl Overview {
         cx: &mut Context<Self>,
     ) {
         if self.working {
+            return;
+        }
+        if (action.starts_with("startServer") || action == "restartServer")
+            && service::installing(cx)
+        {
+            // A server that starts now could load half of the change.
+            self.message = Some((
+                true,
+                "Wait for the plugin or mod change to finish, then try again.".into(),
+            ));
+            cx.notify();
             return;
         }
         self.working = true;

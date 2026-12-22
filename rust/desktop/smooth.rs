@@ -22,6 +22,13 @@ struct Glide {
     anchor: Point<Pixels>,
 }
 
+thread_local! {
+    // The layer is rebuilt with every render, and scrolling renders. Kept here, one glide
+    // takes in every notch instead of a new one piling up per frame, and turning the wheel
+    // around really drops what was left.
+    static GLIDE: Rc<RefCell<Glide>> = Rc::default();
+}
+
 /// The x a wheel event should land at when it happened beside the page column,
 /// or `None` when it is already over the column (or the window is narrow).
 fn into_column(x: Pixels, window: &Window) -> Option<Pixels> {
@@ -38,7 +45,7 @@ fn into_column(x: Pixels, window: &Window) -> Option<Pixels> {
 /// An invisible full-size layer that installs the wheel interceptor while painting.
 /// Put it first in the root so its capture listener runs before any scroll area.
 pub fn layer(reduce_motion: bool) -> impl IntoElement {
-    let glide = Rc::new(RefCell::new(Glide::default()));
+    let glide = GLIDE.with(Rc::clone);
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {

@@ -1,0 +1,26 @@
+{
+  "name": "catalyst-mc",
+  "version": "0.0.0",
+  "description": "Create, run and manage Minecraft servers from your terminal, including over SSH.",
+  "keywords": ["minecraft", "minecraft-server", "paper", "fabric", "purpur", "tui", "cli"],
+  "homepage": "https://github.com/leifiyoo/catalyst",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leifiyoo/catalyst.git"
+  },
+  "license": "GPL-3.0-only",
+  "bin": {
+    "catalyst": "bin/catalyst.js"
+  },
+  "files": ["bin"],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@catalystmc/cli-linux-x64": "0.0.0",
+    "@catalystmc/cli-linux-arm64": "0.0.0",
+    "@catalystmc/cli-darwin-x64": "0.0.0",
+    "@catalystmc/cli-darwin-arm64": "0.0.0",
+    "@catalystmc/cli-win32-x64": "0.0.0"
+  }
+}

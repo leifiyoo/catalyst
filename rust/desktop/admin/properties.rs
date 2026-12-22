@@ -311,6 +311,10 @@ impl Properties {
         let online = text(server, "status") == "Online";
         if self.online != online {
             self.online = online;
+            // Minecraft creates or extends server.properties while it starts.
+            if online {
+                self.refresh_pending = true;
+            }
             cx.notify();
         }
     }
@@ -417,6 +421,32 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
 // Identity includes the key's occurrence because Java properties can contain duplicates.
 type Draft = (String, usize, Option<String>, String);
 
+/// Whether the file still matches what the rows were loaded from or last saved as.
+fn unchanged(rows: &[Property], lines: &[Line]) -> bool {
+    rows.len() == lines.len()
+        && rows.iter().zip(lines).all(|(row, line)| {
+            row.line.key == line.key
+                && row.line.comment == line.comment
+                && (line.comment.is_some() || row.saved.as_ref() == Some(&line.value))
+        })
+}
+
+/// Applies the edits made since `saved` to the list on disk, so players the game or
+/// someone else added or removed meanwhile keep their state.
+fn merge_players(disk: Vec<String>, saved: &[String], names: &[String]) -> Vec<String> {
+    let has = |list: &[String], name: &str| list.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let added: Vec<_> = names
+        .iter()
+        .filter(|name| !has(saved, name) && !has(&disk, name))
+        .cloned()
+        .collect();
+    disk.into_iter()
+        .filter(|name| has(names, name) || !has(saved, name))
+        .chain(added)
+        .collect()
+}
+
+/// Returns the merged lines and whether the file newly disagrees with a draft.
 fn merge(lines: Vec<Line>, drafts: Vec<Draft>) -> (Vec<(Line, Option<String>)>, bool) {
     let mut indices = HashMap::<_, Vec<usize>>::new();
     let mut merged: Vec<_> = lines
@@ -441,7 +471,7 @@ fn merge(lines: Vec<Line>, drafts: Vec<Draft>) -> (Vec<(Line, Option<String>)>, 
             line.value = value;
         } else {
             // Keep removed occurrences visibly dirty, in their original relative order.
-            conflicts = true;
+            conflicts |= previous.is_some();
             merged.push((
                 Line {
                     key,
@@ -478,5 +508,60 @@ mod tests {
         assert_eq!(merged[2].0.value, "Draft");
         assert_eq!(merged[2].1.as_deref(), Some("Updated second"));
         assert_eq!(merged[3].0.value, "32");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_property_removed_on_disk_conflicts_once_and_can_then_be_saved() {
+        let draft = |previous: Option<&str>| {
+            vec![(
+                "motd".to_owned(),
+                1,
+                previous.map(str::to_owned),
+                "Draft".to_owned(),
+            )]
+        };
+        let (merged, conflicts) = merge(Vec::new(), draft(Some("Old")));
+        assert!(conflicts);
+        assert_eq!(merged[0].1, None);
+        let (merged, conflicts) = merge(Vec::new(), draft(None));
+        assert!(!conflicts);
+        assert_eq!(merged[0].0.value, "Draft");
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_a_changed_file_rebuilds_the_rows() {
+        let lines = |motd: &str| {
+            decode::<Vec<Line>>(json!([
+                {"key": "", "value": "", "comment": "# Header"},
+                {"key": "motd", "value": motd}
+            ]))
+            .unwrap()
+        };
+        let rows: Vec<_> = lines("Saved")
+            .into_iter()
+            .map(|line| Property {
+                saved: line.comment.is_none().then(|| line.value.clone()),
+                line,
+                input: None,
+            })
+            .collect();
+        assert!(unchanged(&rows, &lines("Saved")));
+        assert!(!unchanged(&rows, &lines("Edited elsewhere")));
+        assert!(!unchanged(&rows, &lines("Saved")[..1]));
+    }
+
+    #[::core::prelude::v1::test]
+    fn saving_players_keeps_what_changed_on_disk_meanwhile() {
+        let list = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        // Loaded Alex, Steve and Kim. Here Steve was removed and Robin added; in the game
+        // Kim was removed and Noor added.
+        assert_eq!(
+            merge_players(
+                list(&["alex", "Steve", "Noor"]),
+                &list(&["Alex", "Steve", "Kim"]),
+                &list(&["Alex", "Kim", "Robin"]),
+            ),
+            list(&["alex", "Noor", "Robin"])
+        );
     }
 }

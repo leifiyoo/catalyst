@@ -36,6 +36,9 @@ struct OpenFile {
     input: Entity<EditorState>,
     revision: u64,
     saved_revision: u64,
+    saved_content: String,
+    /// Reading may have replaced bytes that aren't UTF-8; the engine then refuses to save.
+    lossy: bool,
     _changes: Subscription,
 }
 
@@ -374,8 +377,9 @@ impl Files {
                 this.editor_error = match result {
                     Ok(mut value) => match value["content"].take() {
                         Value::String(content) => {
-                            let input =
-                                cx.new(|cx| EditorState::new(window, cx).default_value(content));
+                            let input = cx.new(|cx| {
+                                EditorState::new(window, cx).default_value(content.clone())
+                            });
                             let changes = cx.subscribe(&input, |this, input, event, cx| {
                                 if matches!(event, InputEvent::Change)
                                     && let Some(editor) = &mut this.editor
@@ -392,6 +396,8 @@ impl Files {
                                 input,
                                 revision: 0,
                                 saved_revision: 0,
+                                lossy: content.contains(char::REPLACEMENT_CHARACTER),
+                                saved_content: content,
                                 _changes: changes,
                             });
                             None
@@ -407,7 +413,8 @@ impl Files {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browse_ready() {
+        // A folder that is still loading must not swallow a save.
+        if !self.ready() {
             return;
         }
         let Some(editor) = self.editor.as_ref().filter(|editor| editor.dirty()) else {
@@ -417,7 +424,8 @@ impl Files {
         if input.text().len() > EDIT_LIMIT {
             return;
         }
-        let args = json!([self.id, editor.path, input.value()]);
+        let content = input.value();
+        let args = write_args(&self.id, &editor.path, &content, &editor.saved_content);
         let revision = editor.revision;
         let generation = self.generation;
         self.editor_error = None;
@@ -438,17 +446,31 @@ impl Files {
                     Ok(_) => {
                         if let Some(editor) = &mut this.editor {
                             editor.saved_revision = revision;
+                            editor.saved_content = content.to_string();
                             this.saved = !editor.dirty();
                         }
-                        this.list(this.dir.clone(), window, cx);
+                        // A folder opened just before the save is still on its way.
+                        if !this.listing {
+                            this.list(this.dir.clone(), window, cx);
+                        }
                     }
-                    Err(error) => this.editor_error = Some(format!("Couldn't save file: {error}")),
+                    Err(error) => {
+                        this.editor_error = Some(if error.contains("changed on disk") {
+                            "This file changed on disk. Your edits are still here. Use Reload to review the disk version.".into()
+                        } else {
+                            format!("Couldn't save file: {error}")
+                        });
+                    }
                 }
                 cx.notify();
             },
         );
         cx.notify();
     }
+}
+
+fn write_args(id: &str, path: &str, draft: &str, original: &str) -> Value {
+    json!([id, path, draft, original])
 }
 
 fn parent(path: &str) -> &str {
@@ -470,7 +492,19 @@ fn at_or_below<'a>(path: &'a str, target: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::at_or_below;
+    use super::{at_or_below, write_args};
+
+    #[::core::prelude::v1::test]
+    fn file_save_sends_the_original_text_with_the_draft() {
+        let args = write_args(
+            "server",
+            "server.properties",
+            "max-players=20\r\nmotd=Draft\r\n",
+            "max-players=20\r\n",
+        );
+        assert_eq!(args[2], "max-players=20\r\nmotd=Draft\r\n");
+        assert_eq!(args[3], "max-players=20\r\n");
+    }
 
     #[::core::prelude::v1::test]
     fn folder_mutations_only_affect_the_target_and_its_descendants() {

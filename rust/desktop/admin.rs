@@ -250,6 +250,8 @@ impl Admin {
         }
         self.page = page;
         if page == Page::Backups {
+            // Also retries a history that failed to load.
+            self.backups.list_stale = true;
             self.read_backup_status(window, cx);
         }
         cx.notify();

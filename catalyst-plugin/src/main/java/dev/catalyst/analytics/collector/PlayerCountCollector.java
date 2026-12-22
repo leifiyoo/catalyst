@@ -15,8 +15,7 @@ public class PlayerCountCollector {
     }
 
     public void start() {
-        int intervalSeconds = plugin.getConfig().getInt("collection.player-count-interval", 300);
-        long intervalTicks = intervalSeconds * 20L;
+        long intervalTicks = CatalystAnalyticsPlugin.intervalTicks(plugin.getConfig(), "collection.player-count-interval", 300);
 
         // Must read player count on main thread, then store async-safe
         Bukkit.getScheduler().runTaskTimer(plugin, () -> {

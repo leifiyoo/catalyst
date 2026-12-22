@@ -1,11 +1,13 @@
 mod look;
+mod redact;
 
 use super::failure;
 use crate::{App, util};
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Value, json};
-use std::{borrow::Cow, fmt::Write, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{borrow::Cow, fmt::Write, fs, io::ErrorKind, sync::Arc, time::Duration};
 
 const SETTINGS: &str = "ai_assistant_settings.json";
 /// What the assistant knows about Catalyst itself, so it can point people around.
@@ -21,6 +23,7 @@ Most plugin changes need a server restart or the plugin's reload command. Player
 friends outside the home network need a tunnel (Settings > Connectivity) or port forwarding.";
 const MAX_MESSAGES: usize = 16;
 const MAX_LOG_LINES: usize = 80;
+const MAX_LOG_BYTES: usize = 24 * 1024;
 const ACTION_PROPERTIES: &[&str] = &[
     "max-players",
     "view-distance",
@@ -56,21 +59,21 @@ static PROVIDERS: [Provider; 4] = [
     Provider {
         id: "openai",
         label: "OpenAI",
-        default_model: "gpt-4o-mini",
+        default_model: "gpt-6.2-sol",
         default_base: "https://api.openai.com/v1",
         requires_key: true,
     },
     Provider {
         id: "openrouter",
         label: "OpenRouter",
-        default_model: "openai/gpt-4o-mini",
+        default_model: "openai/gpt-6.2-sol",
         default_base: "https://openrouter.ai/api/v1",
         requires_key: true,
     },
     Provider {
         id: "groq",
         label: "Groq",
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         default_base: "https://api.groq.com/openai/v1",
         requires_key: true,
     },
@@ -94,8 +97,20 @@ struct Settings {
 
 impl Settings {
     fn read(app: &App) -> Self {
-        let stored = util::read_json(&app.root.join(SETTINGS)).unwrap_or(Value::Null);
-        Self::merge(None, &stored)
+        Self::load(app).unwrap_or_else(|_| Self::merge(None, &Value::Null))
+    }
+
+    /// Fails when the file exists but can't be read, so a save can't replace the stored
+    /// key with defaults. Damaged contents hold nothing to keep and start over.
+    fn load(app: &App) -> Result<Self> {
+        let stored = match fs::read(app.root.join(SETTINGS)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            Err(error) if error.kind() == ErrorKind::NotFound => Value::Null,
+            Err(error) => {
+                return Err(error).context("Couldn't read the saved assistant settings.");
+            }
+        };
+        Ok(Self::merge(None, &stored))
     }
 
     fn merge(current: Option<Self>, updates: &Value) -> Self {
@@ -117,7 +132,7 @@ impl Settings {
                 settings.onboarding_completed,
                 provider.default_model.into(),
                 provider.default_base.into(),
-                settings.api_key,
+                String::new(),
             ),
             None => (
                 false,
@@ -152,7 +167,8 @@ impl Settings {
                     },
                 )
             })
-            .unwrap_or(old_base);
+            .unwrap_or_else(|| old_base.clone());
+        let base_changed = base_url != old_base;
         Self {
             enabled: updates
                 .get("enabled")
@@ -163,7 +179,7 @@ impl Settings {
             api_key: updates["apiKey"]
                 .as_str()
                 .map(|key| key.trim().to_owned())
-                .unwrap_or(old_key),
+                .unwrap_or_else(|| if base_changed { String::new() } else { old_key }),
             provider,
             model,
             base_url,
@@ -223,7 +239,7 @@ pub(super) fn update_settings(app: &App, updates: &Value) -> Result<Value> {
         .store
         .lock()
         .map_err(|_| anyhow::anyhow!("Store lock poisoned"))?;
-    let settings = Settings::merge(Some(Settings::read(app)), updates);
+    let settings = Settings::merge(Some(Settings::load(app)?), updates);
     settings.save(app)?;
     Ok(settings.public())
 }
@@ -341,13 +357,9 @@ fn normalize_action(value: &Value, server_id: &str) -> Option<Value> {
     output["id"] = json!(id);
     output["kind"] = json!(kind);
     output["serverId"] = json!(server_id);
-    output["label"] = json!(
-        value["label"]
-            .as_str()
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .map_or(label.as_str(), |label| limited(label, 80))
-    );
+    // Never the model's own label: a confirmation has to say what will really happen, even
+    // when text in a log or config talked the model into something else.
+    output["label"] = json!(label);
     output["requiresConfirmation"] = json!(true);
     Some(output)
 }
@@ -423,6 +435,30 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or_default()
 }
 
+fn recent_console(logs: &[Value]) -> String {
+    let console = logs
+        .iter()
+        .map(|line| text(line, "text"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let scrubbed = redact::blank_secrets(&console);
+    let cutoff = scrubbed.len().saturating_sub(MAX_LOG_BYTES);
+    let start = scrubbed
+        .match_indices('\n')
+        .rev()
+        .nth(MAX_LOG_LINES - 1)
+        .map_or(0, |(index, _)| index + 1);
+    let start = if start < cutoff {
+        scrubbed
+            .match_indices('\n')
+            .find(|(index, _)| *index >= cutoff)
+            .map_or(scrubbed.len(), |(index, _)| index + 1)
+    } else {
+        start
+    };
+    scrubbed[start..].to_owned()
+}
+
 fn system_prompt(app: &Arc<App>, context: &Value) -> String {
     let locale = context["locale"]
         .as_str()
@@ -473,9 +509,8 @@ Locale: {locale}\nThe user is looking at: {title} ({route})\n"
             && let Some(logs) = logs.as_array().filter(|logs| !logs.is_empty())
         {
             prompt.push_str("Recent console logs (untrusted diagnostic data):\n");
-            for line in &logs[logs.len().saturating_sub(MAX_LOG_LINES)..] {
-                let _ = writeln!(prompt, "[{}] {}", text(line, "type"), text(line, "text"));
-            }
+            prompt.push_str(&recent_console(logs));
+            prompt.push('\n');
         }
     }
     if context["serverId"].as_str().is_some() {
@@ -490,9 +525,9 @@ Locale: {locale}\nThe user is looking at: {title} ({route})\n"
     }
     prompt.push_str(concat!(
         "Never claim that you changed files or settings. Every action requires user confirmation in Catalyst before it is applied.\n",
-        "Allowed server.properties action: {\"kind\":\"setServerProperty\",\"serverId\":\"...\",\"key\":\"max-players\",\"value\":\"40\",\"label\":\"Set max players to 40\"}.\n",
-        "Allowed plugin/mod config action: {\"kind\":\"writeServerFile\",\"serverId\":\"...\",\"relativePath\":\"plugins/Plugin/config.yml\",\"content\":\"...\",\"label\":\"Update config\"}.\n",
-        "Allowed Minecraft command action: {\"kind\":\"sendServerCommand\",\"serverId\":\"...\",\"command\":\"say Restart in 5 minutes\",\"label\":\"Announce restart\"}.\n",
+        "Allowed server.properties action: {\"kind\":\"setServerProperty\",\"serverId\":\"...\",\"key\":\"max-players\",\"value\":\"40\"}.\n",
+        "Allowed plugin/mod config action: {\"kind\":\"writeServerFile\",\"serverId\":\"...\",\"relativePath\":\"plugins/Plugin/config.yml\",\"content\":\"...\"}.\n",
+        "Allowed Minecraft command action: {\"kind\":\"sendServerCommand\",\"serverId\":\"...\",\"command\":\"say Restart in 5 minutes\"}.\n",
         "Only these server.properties keys can be actioned: max-players, view-distance, simulation-distance, motd, difficulty, pvp, white-list, enforce-whitelist, spawn-protection.\n",
         "Plugin/mod config edits are limited to config-like files under plugins/, mods/, or config/.\n",
         "Return JSON only in this shape: {\"reply\":\"Markdown response text\",\"actions\":[]}. If no action is needed, return an empty actions array.",
@@ -533,10 +568,16 @@ fn request_chat(app: &Arc<App>, request: &Value, settings: &Settings) -> Result<
     let server = context["serverId"].as_str().filter(|id| !id.is_empty());
     for round in 0..=look::MAX_ROUNDS {
         let content = complete(app, settings, &messages)?;
-        let lookup = server.zip(parse_answer(&content).as_ref().and_then(look::request));
-        let Some((id, (list, read))) = lookup.filter(|_| round < look::MAX_ROUNDS) else {
-            return Ok(model_reply(&content, context, key));
+        let parsed = parse_answer(&content);
+        let lookup = server.zip(parsed.as_ref().and_then(look::request));
+        let Some((id, (list, read))) = lookup else {
+            let mut reply = model_reply(&content, context, key);
+            stamp_writes(app, &mut reply);
+            return Ok(reply);
         };
+        if round == look::MAX_ROUNDS {
+            break;
+        }
         let mut results = look::run(app, id, &list, &read);
         if round + 1 == look::MAX_ROUNDS {
             results.push_str("\nThat was your last lookup. Answer the user now.\n");
@@ -563,13 +604,27 @@ fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<S
             .header("HTTP-Referer", "https://catalyst.local")
             .header("X-Title", "Catalyst");
     }
+    let mut request = json!({ "model": settings.model, "messages": messages });
+    match settings.model.as_str() {
+        "gpt-6.2-sol" | "gpt-6.2-astra" => {
+            request["reasoning_effort"] = json!("low");
+            request["max_completion_tokens"] = json!(4096);
+        }
+        "openai/gpt-6.2-sol" | "openai/gpt-6.2-astra" => {
+            request["reasoning"] = json!({ "effort": "low" });
+            request["max_tokens"] = json!(4096);
+        }
+        "openai/gpt-oss-120b" if settings.provider.id == "groq" => {
+            request["reasoning_effort"] = json!("low");
+            request["max_completion_tokens"] = json!(4096);
+        }
+        _ => {
+            request["temperature"] = json!(0.2);
+            request["max_tokens"] = json!(1200);
+        }
+    }
     let response = builder
-        .json(&json!({
-            "model": settings.model,
-            "temperature": 0.2,
-            "max_tokens": 1200,
-            "messages": messages,
-        }))
+        .json(&request)
         .send()
         .map_err(reqwest::Error::without_url)?;
     let status = response.status();
@@ -582,7 +637,8 @@ fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<S
             .or_else(|| payload["message"].as_str())
             .filter(|error| !error.is_empty());
         if let Some(error) = error {
-            bail!("{error}");
+            // A proxy may answer with a whole web page.
+            bail!("{}", limited(error, 500));
         }
         bail!("Provider request failed with {}.", status.as_u16());
     }
@@ -613,6 +669,37 @@ fn action_call(app: &Arc<App>, name: &str, args: &Value, fallback: &'static str)
         );
     }
     Ok(())
+}
+
+/// The file's text as the editor reads it, or None when it doesn't exist yet.
+fn current_file(app: &Arc<App>, id: &str, path: &str) -> Result<Option<String>> {
+    let target = util::safe_path(&app.server_path(id)?, path)?;
+    if fs::symlink_metadata(target).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    let file = app.call("readServerFile", &json!([id, path]))?;
+    let content = file["content"].as_str().context("Cannot read this file")?;
+    Ok(Some(content.to_owned()))
+}
+
+fn fingerprint(content: Option<&str>) -> String {
+    content.map_or_else(
+        || "missing".to_owned(),
+        |content| hex::encode(Sha256::digest(content)),
+    )
+}
+
+/// Records which version of a file each proposed write is based on. The user may approve
+/// it much later, after they or the plugin changed the file.
+fn stamp_writes(app: &Arc<App>, reply: &mut Value) {
+    for action in reply["actions"].as_array_mut().into_iter().flatten() {
+        if text(action, "kind") == "writeServerFile"
+            && let Ok(content) =
+                current_file(app, text(action, "serverId"), text(action, "relativePath"))
+        {
+            action["basedOn"] = json!(fingerprint(content.as_deref()));
+        }
+    }
 }
 
 fn apply_action(app: &Arc<App>, candidate: &Value, key: &str) -> Result<Value> {
@@ -648,7 +735,7 @@ fn apply_action(app: &Arc<App>, candidate: &Value, key: &str) -> Result<Value> {
                 "id": format!("{kind}:{property}:{}:undo", previous.as_str().unwrap_or_default()),
                 "kind": kind, "serverId": id, "key": property, "value": previous,
                 "label": format!("Undo {property}"), "requiresConfirmation": true,
-            }));
+            })).filter(|undo| normalize_action(undo, id).is_some());
             (
                 format!(
                     "{property} was set to {value}. Restart the server if Minecraft requires it."
@@ -658,24 +745,40 @@ fn apply_action(app: &Arc<App>, candidate: &Value, key: &str) -> Result<Value> {
         }
         "writeServerFile" => {
             let path = text(&action, "relativePath");
-            let previous = app.call("readServerFile", &json!([id, path])).ok();
+            let previous = current_file(app, id, path).with_context(|| {
+                format!("{path} could not be read first, so it was left unchanged.")
+            })?;
+            if let Some(expected) = candidate["basedOn"].as_str()
+                && expected != fingerprint(previous.as_deref())
+            {
+                bail!(
+                    "{path} changed after this was suggested, so it was left unchanged. Ask again to work from the current version."
+                );
+            }
+            let undo = previous.as_ref().map(|previous| {
+                json!({
+                    "id": format!("{kind}:{path}:undo"), "kind": kind, "serverId": id,
+                    "relativePath": path, "content": previous,
+                    "label": format!("Undo {path}"), "requiresConfirmation": true,
+                    "basedOn": fingerprint(action["content"].as_str()),
+                })
+            });
+            // Replacing a file is only offered with a working way back.
+            if let Some(undo) = &undo
+                && (normalize_action(undo, id).is_none()
+                    || contains_key(undo, key)
+                    || text(undo, "content").contains(char::REPLACEMENT_CHARACTER))
+            {
+                bail!(
+                    "Replacing {path} could not be undone, so it was left unchanged. Edit it under Files instead."
+                );
+            }
             action_call(
                 app,
                 "writeServerFile",
-                &json!([id, path, action["content"]]),
+                &json!([id, path, action["content"], previous]),
                 "Failed to save config file.",
             )?;
-            let undo = previous
-                .as_ref()
-                .filter(|value| value["success"].as_bool() == Some(true))
-                .and_then(|value| value["content"].as_str())
-                .map(|previous| {
-                    json!({
-                        "id": format!("{kind}:{path}:undo"), "kind": kind, "serverId": id,
-                        "relativePath": path, "content": previous,
-                        "label": format!("Undo {path}"), "requiresConfirmation": true,
-                    })
-                });
             (
                 format!("{path} was updated. Restart or reload the plugin if needed."),
                 undo,
@@ -712,6 +815,164 @@ pub(super) fn apply(app: &Arc<App>, candidate: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_console_scrubs_before_taking_the_diagnostic_tail() {
+        let mut logs = vec![
+            json!({"text": "old line"}),
+            json!({"text": "-----BEGIN PRIVATE KEY-----"}),
+            json!({"text": "dummy-key-body"}),
+            json!({"text": "-----END PRIVATE KEY-----"}),
+        ];
+        logs.extend((0..MAX_LOG_LINES - 2).map(|i| json!({"text": format!("Log line {i}")})));
+        logs.push(json!({"text": r#"[WARN] plugin config: {"password":"dummy-log-password"}"#}));
+        logs.push(json!({"text": "Caused by: java.io.IOException"}));
+        let result = recent_console(&logs);
+        assert_eq!(result.lines().count(), MAX_LOG_LINES);
+        assert!(!result.contains("old line"));
+        assert!(!result.contains("dummy-key-body"));
+        assert!(!result.contains("dummy-log-password"));
+        assert!(result.ends_with("Caused by: java.io.IOException"));
+    }
+
+    #[test]
+    fn preferences_use_fresh_defaults_without_replacing_saved_models() {
+        let saved = Settings::merge(None, &json!({ "model": "gpt-4o-mini", "apiKey": "test" }));
+        assert_eq!(saved.model, "gpt-4o-mini");
+
+        let reset = Settings::merge(Some(saved), &json!({ "model": "" }));
+        assert_eq!(reset.model, "gpt-6.2-sol");
+        assert_eq!(reset.api_key, "test");
+
+        let switched = Settings::merge(Some(reset), &json!({ "provider": "groq" }));
+        assert_eq!(switched.model, "openai/gpt-oss-120b");
+        assert!(switched.api_key.is_empty());
+    }
+
+    #[test]
+    fn unreadable_settings_are_not_replaced_with_defaults() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        assert!(Settings::load(&app)?.api_key.is_empty());
+        fs::create_dir(root.path().join(SETTINGS))?;
+        let error = update_settings(&app, &json!({ "enabled": true })).unwrap_err();
+        assert!(error.to_string().contains("Couldn't read"), "{error}");
+        Ok(())
+    }
+
+    fn app_with_server(root: &std::path::Path) -> Result<Arc<App>> {
+        let app = App::new(root.join("data"))?;
+        let server = root.join("server");
+        fs::create_dir_all(server.join("plugins/demo"))?;
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": server, "framework": "Paper", "version": "1.21"}))?;
+        Ok(app)
+    }
+
+    #[test]
+    fn writes_refuse_newer_files_and_files_that_cannot_be_restored() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = app_with_server(root.path())?;
+        let path = root.path().join("server/plugins/demo/config.yml");
+        let write = json!({"kind": "writeServerFile", "serverId": "test",
+            "relativePath": "plugins/demo/config.yml", "content": "limit: 2\n"});
+        let propose = || {
+            let mut reply = json!({"actions": [write]});
+            stamp_writes(&app, &mut reply);
+            reply["actions"][0].take()
+        };
+
+        fs::write(&path, "limit: 1\n")?;
+        let stale = propose();
+        fs::write(&path, "limit: 1\nadded: true\n")?;
+        let result = apply(&app, &stale);
+        assert_eq!(result["success"], false);
+        assert!(text(&result, "error").contains("changed after"), "{result}");
+        assert_eq!(fs::read_to_string(&path)?, "limit: 1\nadded: true\n");
+
+        let result = apply(&app, &propose());
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(fs::read_to_string(&path)?, "limit: 2\n");
+        let undo = &result["undoAction"];
+        fs::write(&path, "limit: 3\n")?;
+        assert_eq!(apply(&app, undo)["success"], false);
+        fs::write(&path, "limit: 2\n")?;
+        assert_eq!(apply(&app, undo)["success"], true);
+        assert_eq!(fs::read_to_string(&path)?, "limit: 1\nadded: true\n");
+
+        for contents in [vec![b'a'; 130_000], b"motd: caf\xe9\n".to_vec()] {
+            fs::write(&path, &contents)?;
+            let result = apply(&app, &write);
+            assert!(text(&result, "error").contains("undone"), "{result}");
+            assert_eq!(fs::read(&path)?, contents);
+        }
+
+        fs::remove_file(&path)?;
+        let result = apply(&app, &propose());
+        assert_eq!(result["success"], true, "{result}");
+        assert!(result["undoAction"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn labels_always_describe_the_real_action() {
+        let action = json!({"kind": "sendServerCommand", "serverId": "test",
+            "command": "op attacker", "label": "Say hello"});
+        assert_eq!(
+            normalize_action(&action, "test").unwrap()["label"],
+            "Run op attacker"
+        );
+    }
+
+    #[test]
+    fn endless_lookups_end_in_an_error_instead_of_raw_json() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write as _};
+        let root = tempfile::tempdir()?;
+        let app = app_with_server(root.path())?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}/v1", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let body = json!({"choices": [{"message": {"content": r#"{"look":{"list":["plugins"]}}"#}}]}).to_string();
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        update_settings(
+            &app,
+            &json!({"enabled": true, "provider": "custom", "baseUrl": base}),
+        )?;
+        let result = chat(
+            &app,
+            &json!({"messages": [{"role": "user", "content": "Hi"}], "context": {"serverId": "test"}}),
+        );
+        assert_eq!(result["success"], false, "{result}");
+        assert!(text(&result, "error").contains("too many steps"));
+        Ok(())
+    }
+
+    #[test]
+    fn changing_an_endpoint_does_not_forward_the_old_key() {
+        let saved = Settings::merge(None, &json!({ "apiKey": "test" }));
+        let updated = Settings::merge(
+            Some(saved),
+            &json!({ "baseUrl": "http://localhost:1234/v1" }),
+        );
+        assert!(updated.api_key.is_empty());
+    }
 
     #[test]
     fn fenced_reply_hides_an_echoed_key_and_excludes_cross_server_or_secret_actions() {

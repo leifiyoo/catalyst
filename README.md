@@ -13,13 +13,45 @@ Create, run, and manage Minecraft servers from one Windows desktop app.
 
 1. Create a Vanilla, Paper, Fabric, or Purpur server, or import an existing one. Catalyst can download the right Java runtime for each Minecraft version.
 2. Start the server, run commands in the live console, and install plugins from Modrinth. Manage settings, the whitelist, and the ban list without leaving the app.
-3. Schedule world backups or export a server as a ZIP. Use [CatalystAnalytics](catalyst-plugin/README.md) on Paper or Purpur to track TPS, memory, and player activity, or share your server through ngrok.
+3. Schedule world backups or export a stopped server as a ZIP. Use [CatalystAnalytics](catalyst-plugin/README.md) on Paper or Purpur to track TPS, memory, and player activity. You can share servers through ngrok and turn off automatic sharing for individual servers.
 
 ## Install
 
 Run `Catalyst-Setup-<version>.exe` from [GitHub Releases](https://github.com/leifiyoo/catalyst/releases/latest). Automatic updates are enabled by default and install only while Catalyst is closed. To check now, open **Settings → About → Check for updates**.
 
 Upgrading from Electron? Close the old app first. Catalyst reads its existing servers, backups, and settings in place from `%APPDATA%\Catalyst` and still supports server export ZIPs.
+
+## Linux and terminal
+
+`catalyst-tui` is a full-screen terminal app for managing servers, using the live console, editing properties and files, managing the whitelist and bans, backing up worlds, installing Modrinth plugins and mods, viewing analytics, sharing via ngrok, and using the AI assistant. It does not require a desktop session and can be used over SSH. Press `?` for keyboard shortcuts; the mouse wheel scrolls and tabs are clickable.
+
+Once a terminal release is published, install it with npm:
+
+```shell
+npm install -g catalyst-mc
+catalyst
+```
+
+On Linux or macOS, you can install it without Node.js:
+
+```shell
+curl -fsSL https://github.com/leifiyoo/catalyst/releases/latest/download/install.sh | sh
+```
+
+Terminal releases also include `catalyst-<platform>.tar.gz` (Windows: `.zip`) and a `SHA256SUMS` file. The Linux builds use static musl and do not need the host's glibc.
+
+On Alpine or another glibc-free Linux distribution, install a Java runtime built for your distribution and compatible with your Minecraft version. Put its `bin` folder on `PATH` or set `JAVA_HOME` to its installation directory before starting Catalyst. The Java runtime Catalyst downloads for Linux requires glibc.
+
+To build it yourself:
+
+```shell
+cargo build --locked --release --no-default-features --bin catalyst-tui
+./target/release/catalyst-tui
+```
+
+It runs on Linux (including WSL), macOS, and Windows. The data folder is `~/.config/catalyst` on Linux; pass `--data-dir <folder>` to use another one. Quit from the app to save worlds and stop managed servers before closing the terminal. On Linux and macOS, hangup and termination signals also initiate graceful shutdown. Run it inside `tmux` or `screen` to keep it open after you disconnect.
+
+Building for Linux needs a C compiler and `pkg-config`. TLS uses rustls, so OpenSSL isn't required. The GPUI desktop app stays Windows-first.
 
 ## Development
 
@@ -41,11 +73,13 @@ Install [Bach Installer 0.11.5](https://github.com/usebach/bach-installer/releas
 ```powershell
 cargo build --locked --release
 New-Item -ItemType Directory -Force dist/native | Out-Null
-Copy-Item target/release/catalyst.exe, build/catalyst.bach-managed dist/native/
+Copy-Item target/release/catalyst.exe, build/catalyst.bach-managed, LICENSE dist/native/
 bach build --strict
 ```
 
-The [Release workflow](.github/workflows/bach-release.yml) publishes the installer and `latest.json` together. Use `dry_run` to build both without publishing.
+The [Release workflow](.github/workflows/bach-release.yml) builds and checks the installer and all five terminal targets (Linux and macOS x64/arm64, Windows x64) before publishing the installer, update feed and terminal downloads together. It publishes to npm without a stored token once `node npm/setup.mjs` has connected the packages, and skips npm with a warning before that. To build and package 2.1.0 without pushing a release commit or publishing, run `gh workflow run bach-release.yml -f version=2.1.0 -f dry_run=true` on a branch containing the updated workflow.
+
+Draft releases include the npm tarballs as release assets. After publishing the draft on GitHub, run `gh workflow run bach-release.yml -f npm_release_tag=v2.1.0` to publish those packages without rebuilding or pushing a tag. Stable releases use the npm `latest` dist-tag by default. Pass `-f latest=false` for an older release to use `backport`. Prereleases use `next`.
 
 ## Community
 

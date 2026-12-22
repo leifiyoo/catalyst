@@ -1,8 +1,10 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     io::{Cursor, Read},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{App, Asset, ImageCacheError, ImageSource, RenderImage, SharedString, Window};
@@ -10,6 +12,101 @@ use reqwest::{Url, blocking::Client, header::LOCATION, redirect::Policy};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_EDGE: u32 = 4096;
+/// Decoded pictures kept in memory. GPUI itself never lets go of a loaded asset.
+const MAX_CACHED_BYTES: usize = 192 * 1024 * 1024;
+/// A picture nobody asked for in this long is off screen: it may be dropped, and one
+/// that failed (offline, for example) is tried again when it is shown next.
+const IDLE: Duration = Duration::from_secs(30);
+
+struct Cached {
+    used: Instant,
+    /// Zero while the picture is loading or when it failed.
+    bytes: usize,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct ImageCache(HashMap<SharedString, Cached>);
+
+thread_local! {
+    static IMAGES: RefCell<ImageCache> = RefCell::default();
+}
+
+impl ImageCache {
+    fn should_retry(&self, url: &SharedString, now: Instant) -> bool {
+        self.0
+            .get(url)
+            .is_some_and(|image| image.failed && now.duration_since(image.used) > IDLE)
+    }
+
+    /// Notes a use and returns whether the cache just grew past its limit.
+    fn used(&mut self, url: &SharedString, bytes: usize, failed: bool, now: Instant) -> bool {
+        let previous = self.0.insert(
+            url.clone(),
+            Cached {
+                used: now,
+                bytes,
+                failed,
+            },
+        );
+        previous.map_or(0, |image| image.bytes) != bytes && self.bytes() > MAX_CACHED_BYTES
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.values().map(|image| image.bytes).sum()
+    }
+
+    /// Forgets the longest unused pictures until the rest fits, and returns them.
+    fn evict(&mut self, now: Instant) -> Vec<SharedString> {
+        let mut idle: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(_, image)| image.bytes > 0 && now.duration_since(image.used) > IDLE)
+            .map(|(url, image)| (image.used, image.bytes, url.clone()))
+            .collect();
+        idle.sort_unstable_by_key(|(used, ..)| *used);
+        let mut total = self.bytes();
+        let mut evicted = Vec::new();
+        for (_, bytes, url) in idle {
+            if total <= MAX_CACHED_BYTES {
+                break;
+            }
+            total -= bytes;
+            self.0.remove(&url);
+            evicted.push(url);
+        }
+        evicted
+    }
+}
+
+fn cached_image(
+    url: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    let now = Instant::now();
+    if IMAGES.with_borrow(|images| images.should_retry(url, now)) {
+        cx.remove_asset::<RemoteImage>(url);
+    }
+    let result = window.use_asset::<RemoteImage>(url, cx);
+    let bytes = match &result {
+        Some(Ok(image)) => image.as_bytes(0).map_or(0, <[u8]>::len),
+        _ => 0,
+    };
+    let failed = matches!(result, Some(Err(_)));
+    if IMAGES.with_borrow_mut(|images| images.used(url, bytes, failed, now)) {
+        // After this frame, so every picture on the page has been noted as used.
+        cx.defer(|cx| {
+            for url in IMAGES.with_borrow_mut(|images| images.evict(Instant::now())) {
+                if let Some(Ok(image)) = cx.fetch_asset::<RemoteImage>(&url) {
+                    cx.drop_image(image, None);
+                }
+                cx.remove_asset::<RemoteImage>(&url);
+            }
+        });
+    }
+    result
+}
 
 pub(super) fn safe_https(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
@@ -28,9 +125,7 @@ pub(super) fn safe_https(value: &str) -> Option<Url> {
 }
 
 pub(super) fn image_source(url: SharedString) -> ImageSource {
-    ImageSource::from(move |window: &mut Window, cx: &mut App| {
-        window.use_asset::<RemoteImage>(&url, cx)
-    })
+    ImageSource::from(move |window: &mut Window, cx: &mut App| cached_image(&url, window, cx))
 }
 
 /// The pixel size of a gallery image once it has loaded, so the enlarged view can
@@ -40,7 +135,7 @@ pub(super) fn loaded_size(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(f32, f32)> {
-    let image = window.use_asset::<RemoteImage>(url, cx)?.ok()?;
+    let image = cached_image(url, window, cx)?.ok()?;
     let size = image.size(0);
     let (width, height) = (size.width.0 as f32, size.height.0 as f32);
     (width > 0. && height > 0.).then_some((width, height))
@@ -171,7 +266,27 @@ fn is_public(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_public, safe_https};
+    use super::{IDLE, ImageCache, MAX_CACHED_BYTES, is_public, safe_https};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn image_cache_drops_only_idle_pictures_and_retries_failures_later() {
+        let start = Instant::now();
+        let later = start + IDLE + Duration::from_secs(1);
+        let half = MAX_CACHED_BYTES / 2;
+        let mut images = ImageCache::default();
+        assert!(!images.used(&"old".into(), half, false, start));
+        assert!(!images.used(&"visible".into(), half, false, later));
+        assert!(images.used(&"new".into(), half, false, later));
+        assert_eq!(images.evict(later), ["old"]);
+        // Everything left is on screen, so nothing more may go.
+        assert!(images.used(&"newer".into(), half, false, later));
+        assert!(images.evict(later).is_empty());
+
+        images.used(&"offline".into(), 0, true, start);
+        assert!(!images.should_retry(&"offline".into(), start + Duration::from_secs(1)));
+        assert!(images.should_retry(&"offline".into(), later));
+    }
 
     #[test]
     fn remote_images_cannot_resolve_to_local_or_transition_addresses() {

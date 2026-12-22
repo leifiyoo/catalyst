@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, Metadata},
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -16,7 +16,10 @@ use uuid::Uuid;
 
 const REGISTRY: &str = "servers.json";
 const LEGACY_BACKUP: &str = "servers.json.bak";
+const DAMAGED: &str = "servers.json.damaged";
 const BACKUP_COUNT: usize = 5;
+/// Live fields that change with every player. They don't use up the registry snapshots.
+const VOLATILE: [&str; 3] = ["status", "players", "ngrokUrl"];
 
 fn backup_path(root: &Path, index: usize) -> PathBuf {
     root.join(format!("{LEGACY_BACKUP}.{index}"))
@@ -28,18 +31,40 @@ fn valid_record(record: &Value) -> bool {
         .all(|key| record[key].is_string())
 }
 
+/// Invalid records stay in the list, so the next save doesn't erase them.
 fn read_records(path: &Path) -> Result<Vec<Value>> {
-    let mut records: Vec<Value> = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-    let nonempty = !records.is_empty();
-    records.retain(valid_record);
-    ensure!(!nonempty || !records.is_empty(), "No valid server records");
+    let contents = retry_shared(|| fs::read(path))?;
+    let records: Vec<Value> = serde_json::from_slice(&contents)?;
+    ensure!(
+        records.is_empty() || records.iter().any(valid_record),
+        "No valid server records"
+    );
     Ok(records)
+}
+
+fn is_blocked(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        || cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Keeps an unreadable registry for manual recovery before a save replaces it.
+fn keep_damaged(root: &Path) -> Result<()> {
+    let contents = match fs::read(root.join(REGISTRY)) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let kept = root.join(DAMAGED);
+    if !contents.is_empty() && !fs::read(&kept).is_ok_and(|previous| previous == contents) {
+        replace_bytes(&kept, &contents)?;
+    }
+    Ok(())
 }
 
 fn load(root: &Path) -> Result<Vec<Value>> {
     let read_error = match read_records(&root.join(REGISTRY)) {
         Ok(mut records) => {
-            for record in &mut records {
+            for record in records.iter_mut().filter(|record| valid_record(record)) {
                 if !record["serverPath"]
                     .as_str()
                     .is_some_and(|path| Path::new(path).is_dir())
@@ -51,6 +76,18 @@ fn load(root: &Path) -> Result<Vec<Value>> {
         }
         Err(error) => error,
     };
+    // A blocked registry is still intact. Older snapshots would replace it on the next save.
+    if read_error
+        .downcast_ref::<io::Error>()
+        .is_some_and(is_blocked)
+    {
+        return Err(read_error).context("Another program is blocking servers.json");
+    }
+    if let Err(error) = keep_damaged(root) {
+        util::warn(&format!(
+            "[REGISTRY] Could not keep the damaged servers.json: {error:#}"
+        ));
+    }
     for path in (0..BACKUP_COUNT)
         .map(|i| backup_path(root, i))
         .chain([root.join(LEGACY_BACKUP)])
@@ -108,6 +145,21 @@ fn load(root: &Path) -> Result<Vec<Value>> {
 }
 
 fn save(root: &Path, records: &[Value]) -> Result<()> {
+    write_registry(root, records)?;
+    // Keep the committed state at .bak.0 while retaining four earlier snapshots.
+    for index in (1..BACKUP_COUNT).rev() {
+        let newer = backup_path(root, index - 1);
+        if newer.is_file() {
+            let _ = fs::rename(newer, backup_path(root, index));
+        }
+    }
+    let primary = root.join(REGISTRY);
+    let _ = replace_copy(&primary, &backup_path(root, 0));
+    let _ = replace_copy(&primary, &root.join(LEGACY_BACKUP));
+    Ok(())
+}
+
+fn write_registry(root: &Path, records: &[Value]) -> Result<()> {
     fs::create_dir_all(root)?;
     let primary = root.join(REGISTRY);
     let pending = root.join("servers.json.tmp");
@@ -124,21 +176,14 @@ fn save(root: &Path, records: &[Value]) -> Result<()> {
         let _ = fs::remove_file(pending);
         return Err(error).context("Could not replace servers.json");
     }
-
-    // Keep the committed state at .bak.0 while retaining four earlier snapshots.
-    for index in (1..BACKUP_COUNT).rev() {
-        let newer = backup_path(root, index - 1);
-        let older = backup_path(root, index);
-        if newer.is_file() {
-            let _ = replace_copy(&newer, &older);
-        }
-    }
-    let _ = replace_copy(&primary, &backup_path(root, 0));
-    let _ = replace_copy(&primary, &root.join(LEGACY_BACKUP));
     Ok(())
 }
 
 fn commit_registry(pending: &Path, primary: &Path) -> io::Result<()> {
+    retry_shared(|| fs::rename(pending, primary))
+}
+
+fn retry_shared<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
     {
         use std::{
@@ -146,15 +191,11 @@ fn commit_registry(pending: &Path, primary: &Path) -> io::Result<()> {
             time::{Duration, Instant},
         };
 
-        // A Windows reader can briefly deny delete sharing, which also blocks an atomic rename.
+        // Another Windows program can briefly deny sharing, which blocks reads and atomic renames.
         let deadline = Instant::now() + Duration::from_millis(600);
         loop {
-            let result = fs::rename(pending, primary);
-            if !result
-                .as_ref()
-                .is_err_and(|error| matches!(error.raw_os_error(), Some(5 | 32 | 33)))
-                || Instant::now() >= deadline
-            {
+            let result = attempt();
+            if !result.as_ref().is_err_and(is_blocked) || Instant::now() >= deadline {
                 return result;
             }
             thread::sleep(Duration::from_millis(20));
@@ -162,7 +203,23 @@ fn commit_registry(pending: &Path, primary: &Path) -> io::Result<()> {
     }
 
     #[cfg(not(windows))]
-    fs::rename(pending, primary)
+    attempt()
+}
+
+/// `io::copy` with a larger buffer than its 8 KB default, for worlds and archives.
+pub(crate) fn copy_buffered(source: impl Read, target: &mut impl Write) -> io::Result<u64> {
+    io::copy(&mut BufReader::with_capacity(128 * 1024, source), target)
+}
+
+/// Files that are compressed already are stored as they are; deflating them only costs time.
+pub(crate) fn precompressed(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["jar", "zip", "gz", "7z", "png", "jpg", "ogg", "mp3"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
 }
 
 pub(crate) fn replace_copy(source: &Path, target: &Path) -> Result<()> {
@@ -170,6 +227,7 @@ pub(crate) fn replace_copy(source: &Path, target: &Path) -> Result<()> {
     let metadata = source.metadata()?;
     let mut staged = NamedTempFile::new_in(target.parent().context("No destination folder")?)?;
     io::copy(&mut source, staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
     let copied = staged.persist(target).map_err(|error| error.error)?;
     copied.set_permissions(metadata.permissions())?;
     Ok(())
@@ -178,6 +236,17 @@ pub(crate) fn replace_copy(source: &Path, target: &Path) -> Result<()> {
 fn replace_bytes(target: &Path, contents: &[u8]) -> Result<()> {
     let mut staged = NamedTempFile::new_in(target.parent().context("No destination folder")?)?;
     staged.write_all(contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Temporary files are private; keep the mode of the replaced file, such as a start script.
+        let permissions = fs::metadata(target).map_or_else(
+            |_| fs::Permissions::from_mode(0o644),
+            |metadata| metadata.permissions(),
+        );
+        staged.as_file().set_permissions(permissions)?;
+    }
+    staged.as_file().sync_all()?;
     staged.persist(target).map_err(|error| error.error)?;
     Ok(())
 }
@@ -188,6 +257,7 @@ pub fn servers(app: &App) -> Result<Vec<Value>> {
         .lock()
         .map_err(|_| anyhow!("Server registry lock poisoned"))?;
     let mut records = load(&app.root)?;
+    records.retain(valid_record);
     for record in &mut records {
         if record["eulaAccepted"].is_null() {
             let accepted = record["serverPath"]
@@ -235,12 +305,30 @@ fn amend(app: &App, id: &str, change: impl FnOnce(&mut Value) -> Result<()>) -> 
     let mut records = load(&app.root)?;
     let record = records
         .iter_mut()
-        .find(|record| record["id"] == id)
+        .find(|record| record["id"] == id && valid_record(record))
         .context("Server not found")?;
+    let before = record.clone();
     change(record)?;
     let updated = record.clone();
-    save(&app.root, &records)?;
+    if updated == before {
+        return Ok(updated);
+    }
+    if without_volatile(&updated) == without_volatile(&before)
+        && backup_path(&app.root, 0).is_file()
+    {
+        write_registry(&app.root, &records)?;
+    } else {
+        save(&app.root, &records)?;
+    }
     Ok(updated)
+}
+
+fn without_volatile(record: &Value) -> Value {
+    let mut record = record.clone();
+    if let Some(fields) = record.as_object_mut() {
+        fields.retain(|key, _| !VOLATILE.contains(&key.as_str()));
+    }
+    record
 }
 
 fn merge_json(target: &mut Value, patch: Value) {
@@ -340,7 +428,7 @@ fn delete_server(app: &Arc<App>, id: &str) -> Result<Value> {
     let mut records = load(&app.root)?;
     let index = records
         .iter()
-        .position(|record| record["id"] == id)
+        .position(|record| record["id"] == id && valid_record(record))
         .context("Server not found")?;
     let record = records.remove(index);
     let path = Path::new(
@@ -568,10 +656,20 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
     let id = util::arg(args, 0)?;
     match action {
         "deleteServer" => return delete_server(app, id),
-        "setServerIcon" => return icon::set(app, id, Path::new(util::arg(args, 1)?)),
-        "clearServerIcon" => return icon::clear(app, id),
-        "updateServerSettings" => update_settings(app, id, &args[1])?,
+        "setServerIcon" | "clearServerIcon" => {
+            let _editing = app.file_edits.lock().unwrap();
+            return if action == "setServerIcon" {
+                icon::set(app, id, Path::new(util::arg(args, 1)?))
+            } else {
+                icon::clear(app, id)
+            };
+        }
+        "updateServerSettings" => {
+            let _editing = app.file_edits.lock().unwrap();
+            update_settings(app, id, &args[1])?;
+        }
         "acceptEula" => {
+            let _editing = app.file_edits.lock().unwrap();
             amend(app, id, |record| {
                 let path = Path::new(
                     record["serverPath"]
@@ -593,13 +691,11 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
         }
         "exportServer" => return archive::export(app, id, args[1].as_str().map(Path::new)),
         "getServerProperties" => {
-            return Ok(Value::Array(
-                app.server_path(id)
-                    .ok()
-                    .map_or_else(Vec::new, |path| files::properties(&path)),
-            ));
+            return Ok(Value::Array(files::properties(&app.server_path(id)?)?));
         }
         "saveServerProperties" => {
+            // Always taken before the registry lock, as in the icon and restore actions.
+            let _editing = app.file_edits.lock().unwrap();
             amend(app, id, |record| {
                 let path = Path::new(
                     record["serverPath"]
@@ -616,25 +712,36 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
             })?;
         }
         "getWhitelist" | "getBanlist" => {
-            return Ok(Value::Array(
-                app.server_path(id).ok().map_or_else(Vec::new, |path| {
-                    files::players(&path, action == "getBanlist")
-                }),
-            ));
+            return Ok(Value::Array(files::players(
+                &app.server_path(id)?,
+                action == "getBanlist",
+            )?));
         }
         "saveWhitelist" | "saveBanlist" => {
-            files::save_players(&app.server_path(id)?, &args[1], action == "saveBanlist")?
+            let root = app.server_path(id)?;
+            let banned = action == "saveBanlist";
+            let uuids = files::player_uuids(&root, &args[1], banned, |name| {
+                files::mojang_uuid(&app.http, name)
+            })?;
+            let _editing = app.file_edits.lock().unwrap();
+            files::save_players(&root, &args[1], banned, &uuids)?;
         }
         "listServerFiles" => {
-            return Ok(Value::Array(
-                app.server_path(id).ok().map_or_else(Vec::new, |path| {
-                    files::list(&path, args[1].as_str().unwrap_or(""))
-                }),
-            ));
+            return Ok(Value::Array(files::list(
+                &app.server_path(id)?,
+                args[1].as_str().unwrap_or(""),
+            )?));
         }
-        "readServerFile" | "writeServerFile" | "deleteServerFile" | "renameServerFile"
-        | "copyServerFile" => {
-            return files::edit(&app.server_path(id)?, action, util::arg(args, 1)?, &args[2]);
+        "readServerFile" | "createServerFile" | "writeServerFile" | "deleteServerFile"
+        | "renameServerFile" | "copyServerFile" => {
+            let _editing = app.file_edits.lock().unwrap();
+            return files::edit(
+                &app.server_path(id)?,
+                action,
+                util::arg(args, 1)?,
+                &args[2],
+                &args[3],
+            );
         }
         _ => bail!("Unknown server registry action: {action}"),
     }
@@ -800,6 +907,87 @@ mod tests {
         assert_eq!(delete_server(&app, "legacy")?["success"], true);
         assert!(app.servers()?.is_empty());
         assert_eq!(fs::read(external.join("server.jar"))?.as_slice(), b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn player_counts_leave_the_registry_snapshots_alone() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        let read = |index| fs::read(backup_path(root.path(), index));
+        app.insert_server(record(root.path(), "First"))?;
+        // Without a snapshot even a live field creates one.
+        fs::remove_file(backup_path(root.path(), 0))?;
+        app.patch_server("legacy", json!({"players": "1/56"}))?;
+        assert!(read(0).is_ok());
+        app.patch_server("legacy", json!({"name": "Second"}))?;
+        let snapshots = [read(0)?, read(1)?];
+        for online in 0..20 {
+            let players = format!("{online}/56");
+            app.patch_server(
+                "legacy",
+                json!({"players": players, "status": "Online", "ngrokUrl": null}),
+            )?;
+            assert_eq!(app.server("legacy")?["players"], players);
+        }
+        assert_eq!([read(0)?, read(1)?], snapshots);
+        assert!(!backup_path(root.path(), 2).exists());
+
+        let registry = root.path().join(REGISTRY);
+        let written = fs::metadata(&registry)?.modified()?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        app.patch_server("legacy", json!({"players": "19/56"}))?;
+        assert_eq!(fs::metadata(&registry)?.modified()?, written);
+
+        app.patch_server("legacy", json!({"name": "Third"}))?;
+        assert_eq!(read(1)?, snapshots[0]);
+        assert_eq!(read(2)?, snapshots[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn saves_keep_invalid_records_and_a_damaged_registry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        let registry = root.path().join(REGISTRY);
+        let invalid = json!({"id": "broken", "name": "No version", "serverPath": root.path()});
+        util::write_json(
+            &registry,
+            &json!([invalid, null, record(root.path(), "Valid")]),
+        )?;
+        assert_eq!(app.servers()?.len(), 1);
+        assert!(
+            app.patch_server("broken", json!({"players": "0/1"}))
+                .is_err()
+        );
+        app.patch_server("legacy", json!({"name": "Renamed"}))?;
+        let saved = util::read_json(&registry)?;
+        assert_eq!(saved[0], invalid);
+        assert_eq!(saved[1], Value::Null);
+        assert_eq!(saved[2]["name"], "Renamed");
+
+        fs::write(&registry, b"[{\"id\": \"cut off")?;
+        app.patch_server("legacy", json!({"name": "Recovered"}))?;
+        assert_eq!(app.server("legacy")?["name"], "Recovered");
+        assert_eq!(fs::read(root.path().join(DAMAGED))?, b"[{\"id\": \"cut off");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_blocked_registry_is_not_replaced_by_an_older_snapshot() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir()?;
+        save(root.path(), &[record(root.path(), "Old")])?;
+        write_registry(root.path(), &[record(root.path(), "Current")])?;
+        let blocker = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.path().join(REGISTRY))?;
+        assert!(load(root.path()).is_err());
+        drop(blocker);
+        assert_eq!(load(root.path())?[0]["name"], "Current");
         Ok(())
     }
 }

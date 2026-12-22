@@ -31,36 +31,7 @@ impl Properties {
                             this.feedback = Feedback::None;
                         }
                         this.load_failed = false;
-                        let mut occurrences = HashMap::new();
-                        let drafts = this
-                            .rows
-                            .take()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|prop| {
-                                if prop.line.comment.is_some() {
-                                    return None;
-                                }
-                                let occurrence =
-                                    occurrences.entry(prop.line.key.clone()).or_insert(0);
-                                *occurrence += 1;
-                                prop.edited(cx).then(|| {
-                                    (
-                                        prop.line.key.clone(),
-                                        *occurrence,
-                                        prop.saved.clone(),
-                                        prop.value(cx).into_owned(),
-                                    )
-                                })
-                            })
-                            .collect();
-                        let (rows, conflicts) = merge(lines, drafts);
-                        this.conflicts = conflicts;
-                        this.rows = Some(
-                            rows.into_iter()
-                                .map(|(line, saved)| Self::property(line, saved, window, cx))
-                                .collect(),
-                        );
+                        this.adopt(lines, window, cx);
                     }
                     Err(message) => {
                         this.load_failed = true;
@@ -70,6 +41,50 @@ impl Properties {
             },
         );
         cx.notify();
+    }
+
+    /// Shows the file's current lines with the unsaved edits on top. Returns whether an
+    /// edited property was also changed on disk since it was last read.
+    fn adopt(&mut self, lines: Vec<Line>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Rebuilding the rows would take the focus out of the field being edited.
+        if self
+            .rows
+            .as_ref()
+            .is_some_and(|rows| unchanged(rows, &lines))
+        {
+            return false;
+        }
+        let mut occurrences = HashMap::new();
+        let drafts: Vec<_> = self
+            .rows
+            .take()
+            .into_iter()
+            .flatten()
+            .filter_map(|prop| {
+                if prop.line.comment.is_some() {
+                    return None;
+                }
+                let occurrence = occurrences.entry(prop.line.key.clone()).or_insert(0);
+                *occurrence += 1;
+                prop.edited(cx).then(|| {
+                    (
+                        prop.line.key.clone(),
+                        *occurrence,
+                        prop.saved.clone(),
+                        prop.value(cx).into_owned(),
+                    )
+                })
+            })
+            .collect();
+        let edited = !drafts.is_empty();
+        let (rows, conflicts) = merge(lines, drafts);
+        self.conflicts = conflicts || (self.conflicts && edited);
+        self.rows = Some(
+            rows.into_iter()
+                .map(|(line, saved)| Self::property(line, saved, window, cx))
+                .collect(),
+        );
+        conflicts
     }
 
     pub(super) fn property(
@@ -105,7 +120,6 @@ impl Properties {
         let Some(rows) = &self.rows else {
             return;
         };
-        let mut lines = Vec::with_capacity(rows.len());
         for prop in rows {
             let value = prop.value(cx);
             if prop.edited(cx)
@@ -124,14 +138,51 @@ impl Properties {
                 cx.notify();
                 return;
             }
-            lines.push(Line {
-                key: prop.line.key.clone(),
-                value: value.into_owned(),
-                comment: prop.line.comment.clone(),
-            });
         }
         self.saving = true;
         self.feedback = Feedback::None;
+        let generation = self.generation;
+        // Saving writes the whole file, and the server or another editor may have changed
+        // it since it was read. Pick up those changes first; stop if they touch an edit.
+        run(
+            self.app.clone(),
+            "getServerProperties",
+            json!([self.id]),
+            window,
+            cx,
+            move |this, result, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result.and_then(decode::<Vec<Line>>) {
+                    Ok(lines) => {
+                        if this.adopt(lines, window, cx) {
+                            this.saving = false;
+                        } else {
+                            this.write_properties(window, cx);
+                        }
+                    }
+                    Err(message) => {
+                        this.saving = false;
+                        this.feedback = Feedback::fail("save properties", message);
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn write_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lines: Vec<_> = self
+            .rows
+            .iter()
+            .flatten()
+            .map(|prop| Line {
+                key: prop.line.key.clone(),
+                value: prop.value(cx).into_owned(),
+                comment: prop.line.comment.clone(),
+            })
+            .collect();
         let generation = self.generation;
         run(
             self.app.clone(),

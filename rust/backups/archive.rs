@@ -3,19 +3,29 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Datelike, Local, SecondsFormat, TimeZone, Timelike, Utc};
 use serde::Serialize;
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-use crate::util;
+use crate::{
+    store::{copy_buffered, precompressed},
+    util,
+};
 
 const DIRECTORY: &str = "backups";
+const MAX_RESTORE_ENTRIES: usize = 1_000_000;
+const TEMP_PREFIX: &str = ".catalyst-backup-";
+/// Longest user-chosen part of a filename. Filesystems allow 255 characters in total.
+const MAX_SUFFIX: usize = 100;
+/// Free space a backup leaves to the running servers, checked after every `SPACE_INTERVAL` bytes.
+const SPACE_RESERVE: u64 = 512 * 1024 * 1024;
+const SPACE_INTERVAL: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,11 +65,26 @@ impl BackupEntry {
     }
 }
 
-fn backup_component(name: &str) -> bool {
-    if cfg!(windows) {
-        name.eq_ignore_ascii_case(DIRECTORY)
-    } else {
-        name == DIRECTORY
+fn is_backup_dir(directory: &Path, _candidate: &Path, metadata: &Metadata) -> Result<bool> {
+    if !metadata.is_dir() || is_link(metadata) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(directory) {
+            Ok(backups) => Ok((backups.dev(), backups.ino()) == (metadata.dev(), metadata.ino())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match directory.canonicalize() {
+            Ok(backups) => Ok(backups == _candidate.canonicalize()?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -98,15 +123,51 @@ pub(super) fn backup_name(name: Option<&str>, kind: Kind, now: &str) -> (String,
     let (label, suffix) = name.filter(|s| !s.trim().is_empty()).map_or_else(
         || (label.to_owned(), suffix.to_owned()),
         |name| {
-            let safe = name.encode_utf16().map(|unit| match unit {
-                45 | 48..=57 | 65..=90 | 95 | 97..=122 => (unit as u8) as char,
-                _ => '_',
-            });
+            let safe = name
+                .trim()
+                .encode_utf16()
+                .take(MAX_SUFFIX)
+                .map(|unit| match unit {
+                    45 | 48..=57 | 65..=90 | 95 | 97..=122 => (unit as u8) as char,
+                    _ => '_',
+                });
             (name.trim().to_owned(), safe.collect())
         },
     );
     let timestamp = now.replace([':', '.'], "-");
     (format!("backup-{timestamp}-{suffix}.zip"), label)
+}
+
+/// Creates the file a backup is written to, after removing what a crash left behind.
+pub(super) fn temporary_archive(directory: &Path) -> Result<NamedTempFile> {
+    remove_abandoned(directory, Duration::from_secs(24 * 60 * 60));
+    Ok(tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(directory)?)
+}
+
+fn remove_abandoned(directory: &Path, age: Duration) {
+    for child in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = child.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // Earlier versions used the default names of the tempfile crate.
+        let ours = name.starts_with(TEMP_PREFIX)
+            || name.strip_prefix(".tmp").is_some_and(|random| {
+                random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if ours
+            && child.metadata().is_ok_and(|metadata| {
+                metadata.is_file()
+                    && metadata
+                        .modified()
+                        .is_ok_and(|time| time.elapsed().is_ok_and(|elapsed| elapsed >= age))
+            })
+        {
+            let _ = fs::remove_file(child.path());
+        }
+    }
 }
 
 fn archived_label(filename: &str) -> (String, Kind) {
@@ -243,37 +304,48 @@ pub(super) fn write_zip(
 ) -> Result<()> {
     let mut selected = Vec::new();
     let mut total_bytes = 0u64;
-    let walker = WalkDir::new(root)
+    let directory = backup_dir(root)?;
+    let mut walker = WalkDir::new(root)
+        .min_depth(1)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.depth() == 1 && backup_component(&entry.file_name().to_string_lossy()) {
-                return false;
-            }
-            #[cfg(windows)]
-            if entry.file_type().is_dir()
-                && fs::symlink_metadata(entry.path()).is_ok_and(|metadata| is_link(&metadata))
-            {
-                return false;
-            }
-            true
-        });
-    for entry in walker {
+        .into_iter();
+    while let Some(entry) = walker.next() {
         check()?;
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if error.depth() == 0 => return Err(error.into()),
-            Err(_) => continue,
+            // A running server may delete temporary files at any time.
+            Err(error)
+                if error.depth() > 0
+                    && error
+                        .io_error()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).context("Could not walk the server folder for backup");
+            }
         };
-        if !entry.file_type().is_file() {
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || transient_session_lock(entry.path(), &error) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not inspect {}", entry.path().display()));
+            }
+        };
+        if entry.file_type().is_dir()
+            && (is_link(&metadata)
+                || (entry.depth() == 1 && is_backup_dir(&directory, entry.path(), &metadata)?))
+        {
+            walker.skip_current_dir();
             continue;
         }
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
         if !metadata.is_file() || is_link(&metadata) {
             continue;
         }
@@ -284,6 +356,7 @@ pub(super) fn write_zip(
     let total_files = selected.len();
     let mut archive = ZipWriter::new(destination);
     let mut processed_bytes = 0u64;
+    let mut next_space_check = SPACE_INTERVAL;
     let mut processed_files = 0;
     let mut last_percent = 5;
     report(last_percent, processed_files, total_files)?;
@@ -316,7 +389,13 @@ pub(super) fn write_zip(
                 return Err(error).with_context(|| format!("Could not read {}", path.display()));
             }
         };
-        archive.start_file(name.as_ref(), entry_options(&file, size)?)?;
+        let mut options = entry_options(&file, size)?;
+        if precompressed(&path) {
+            options = options
+                .compression_method(CompressionMethod::Stored)
+                .compression_level(None);
+        }
+        archive.start_file(name.as_ref(), options)?;
         loop {
             check()?;
             let len = match file.read(&mut buffer) {
@@ -334,6 +413,13 @@ pub(super) fn write_zip(
             };
             archive.write_all(&buffer[..len])?;
             processed_bytes += len as u64;
+            if processed_bytes >= next_space_check {
+                next_space_check = processed_bytes + SPACE_INTERVAL;
+                ensure!(
+                    !util::available_space(root).is_ok_and(|free| free < SPACE_RESERVE),
+                    "There is not enough free disk space to finish this backup."
+                );
+            }
             if total_bytes != 0 {
                 let percent = ((u128::from(processed_bytes) * 95 + u128::from(total_bytes / 2))
                     / u128::from(total_bytes))
@@ -362,8 +448,7 @@ fn archive_components(name: &str) -> Result<impl Iterator<Item = &str>> {
         ensure!(
             safe_component(component)
                 && (index != 0
-                    || (!backup_component(component)
-                        && component.as_bytes().get(1) != Some(&b':'))),
+                    || (component != DIRECTORY && component.as_bytes().get(1) != Some(&b':'))),
             "Invalid backup entry: {name}"
         );
     }
@@ -376,14 +461,35 @@ fn restore_relative(name: &str) -> Result<PathBuf> {
 
 pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
     let parent = root.parent().context("Cannot restore a filesystem root")?;
+    let mut archive = ZipArchive::new(File::open(path)?)?;
+    if !archive.is_empty() {
+        check_restore_budget(
+            &archive,
+            util::available_space(root)?.min(util::available_space(parent)?),
+        )?;
+    }
     let staged = TempDir::with_prefix_in(".catalyst-restore-", parent)?;
     let incoming = staged.path().join("incoming");
     fs::create_dir(&incoming)?;
-    let mut archive = ZipArchive::new(File::open(path)?)?;
+    let directory = backup_dir(root)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name().context("Invalid filename in backup")?;
-        let output = incoming.join(restore_relative(&name)?);
+        let relative = restore_relative(&name)?;
+        let first = relative
+            .components()
+            .next()
+            .context("Invalid backup entry")?;
+        let candidate = root.join(first);
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => ensure!(
+                !is_backup_dir(&directory, &candidate, &metadata)?,
+                "The archive would overwrite the backups directory."
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let output = incoming.join(relative);
         ensure!(!entry.is_symlink(), "Symbolic link in backup: {name}");
         if entry.is_dir() {
             fs::create_dir_all(output)?;
@@ -393,7 +499,13 @@ pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
                 .write(true)
                 .create_new(true)
                 .open(&output)?;
-            io::copy(&mut entry, &mut file)?;
+            let size = entry.size();
+            let copied = copy_buffered(entry.by_ref().take(size), &mut file)?;
+            ensure!(
+                copied == size && entry.read(&mut [0])? == 0,
+                "The size of {} does not match the backup archive.",
+                output.display()
+            );
             if let Some(time) = entry.last_modified().and_then(|time| {
                 Local
                     .with_ymd_and_hms(
@@ -418,18 +530,45 @@ pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
     Ok(staged)
 }
 
-pub(super) fn restore(staged: TempDir, root: &Path) -> Result<()> {
+fn check_restore_budget(archive: &ZipArchive<File>, mut available: u64) -> Result<()> {
+    ensure!(
+        archive.len() <= MAX_RESTORE_ENTRIES,
+        "The backup contains too many entries."
+    );
+    for index in 0..archive.len() {
+        let entry = archive.by_index_data(index)?;
+        ensure!(
+            entry.size() <= available,
+            "There is not enough free disk space to restore this backup."
+        );
+        ensure!(
+            !entry.is_dir() || entry.size() == 0,
+            "A backup directory entry contains file data."
+        );
+        available -= entry.size();
+    }
+    Ok(())
+}
+
+/// Swaps the staged files in. The returned folder holds the previous files; dropping it deletes
+/// them, which can take a while for a large world.
+pub(super) fn restore(staged: TempDir, root: &Path) -> Result<TempDir> {
     let incoming = staged.path().join("incoming");
     let previous = staged.path().join("previous");
     let before = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
     let after = fs::read_dir(&incoming)?.collect::<io::Result<Vec<_>>>()?;
+    let directory = backup_dir(root)?;
     fs::create_dir(&previous)?;
     let mut moved_out = Vec::new();
     let mut moved_in = Vec::new();
     let result = (|| -> Result<()> {
         for entry in before {
             let name = entry.file_name();
-            if !backup_component(&name.to_string_lossy()) {
+            if !is_backup_dir(
+                &directory,
+                &entry.path(),
+                &fs::symlink_metadata(entry.path())?,
+            )? {
                 fs::rename(entry.path(), previous.join(&name))?;
                 moved_out.push(name);
             }
@@ -473,7 +612,7 @@ pub(super) fn restore(staged: TempDir, root: &Path) -> Result<()> {
         }
         return Err(error);
     }
-    Ok(())
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -648,6 +787,134 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap_err().to_string(), "Backup cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn backup_skips_a_file_deleted_while_it_runs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        let selected = root.join("level.dat");
+        fs::write(&selected, b"temporary")?;
+        fs::write(root.join("server.properties"), b"level-name=world")?;
+        let path = temp.path().join("partial");
+        write_zip(
+            &root,
+            &mut File::create(&path)?,
+            || Ok(()),
+            |percent, _, _| {
+                if percent == 5 {
+                    fs::remove_file(&selected)?;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(ZipArchive::new(File::open(path)?)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_checks_total_space_and_rejects_an_incorrect_declared_size() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        fs::write(root.join("level.dat"), b"live world")?;
+        let path = temp.path().join("fixture.zip");
+        let mut writer = ZipWriter::new(File::create(&path)?);
+        for name in ["one", "two"] {
+            writer.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )?;
+            writer.write_all(b"1234")?;
+        }
+        drop(writer.finish()?);
+        let archive = ZipArchive::new(File::open(&path)?)?;
+        check_restore_budget(&archive, 8)?;
+        assert!(
+            check_restore_budget(&archive, 7)
+                .unwrap_err()
+                .to_string()
+                .contains("free disk space")
+        );
+        drop(archive);
+        let mut bytes = fs::read(&path)?;
+        let central = bytes
+            .windows(4)
+            .position(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        bytes[central + 24..central + 28].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&path, bytes)?;
+        assert!(stage_restore(&root, &path).is_err());
+        assert_eq!(fs::read(root.join("level.dat"))?, b"live world");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn long_names_fit_into_a_filename() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let long = "World ".repeat(80);
+        let (filename, label) = backup_name(Some(&long), Kind::Manual, "2026-04-04T10:00:00.001Z");
+        assert_eq!(label, long.trim());
+        fs::create_dir(temp.path().join(DIRECTORY))?;
+        fs::write(temp.path().join(DIRECTORY).join(&filename), b"zip")?;
+        assert!(existing_archive(temp.path(), &filename, "missing").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn only_abandoned_temporary_archives_are_removed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for name in [
+            ".catalyst-backup-abc123",
+            ".tmpAbC123",
+            ".tmp-notes",
+            "kept.zip",
+        ] {
+            fs::write(temp.path().join(name), b"data")?;
+        }
+        let current = temporary_archive(temp.path())?;
+        assert_eq!(fs::read_dir(temp.path())?.count(), 5);
+        drop(current);
+        remove_abandoned(temp.path(), Duration::ZERO);
+        let mut names = fs::read_dir(temp.path())?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        assert_eq!(names, [".tmp-notes", "kept.zip"]);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_files_are_stored_and_restore_unchanged() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("server");
+        fs::create_dir_all(root.join(DIRECTORY))?;
+        let contents = vec![7; 300_000];
+        fs::write(root.join("server.jar"), &contents)?;
+        fs::write(root.join("level.dat"), &contents)?;
+        let path = root.join("backups/backup.zip");
+        write_zip(
+            &root,
+            &mut File::create(&path)?,
+            || Ok(()),
+            |_, _, _| Ok(()),
+        )?;
+        let mut archive = ZipArchive::new(File::open(&path)?)?;
+        assert_eq!(
+            archive.by_name("server.jar")?.compression(),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            archive.by_name("level.dat")?.compression(),
+            CompressionMethod::Deflated
+        );
+        drop(archive);
+        fs::write(root.join("server.jar"), b"broken")?;
+        restore(stage_restore(&root, &path)?, &root)?;
+        assert_eq!(fs::read(root.join("server.jar"))?, contents);
         Ok(())
     }
 }

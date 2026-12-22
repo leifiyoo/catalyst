@@ -159,6 +159,8 @@ impl Admin {
             let target = target.clone();
             let input = input.clone();
             dialog.title("Delete Server?").close_button(false).overlay_closable(false)
+                // Enter in the name field must not dismiss the dialog as if it had worked.
+                .on_ok(|_, _, _| false)
                 .child(format!("Permanently delete “{name}” and its files, logs and backups? This can't be undone."))
                 .child(field("Type the Server Name to Confirm", naked_input(&input, cx).aria_label("Type the server name to confirm"), cx))
                 .footer(row().justify_end().gap_2().child(cancel_dialog())

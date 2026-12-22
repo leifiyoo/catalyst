@@ -41,6 +41,30 @@ impl History {
         self.forward.clear();
     }
 
+    /// Forgets places in this direction that can't be opened any more, such as a deleted
+    /// server, so one of them doesn't block every step behind it.
+    pub fn skip(&mut self, back: bool, open: impl Fn(&Place) -> bool) {
+        let steps = if back {
+            &mut self.back
+        } else {
+            &mut self.forward
+        };
+        while steps
+            .last()
+            .is_some_and(|place| self.current.as_ref() == Some(place) || !open(place))
+        {
+            steps.pop();
+        }
+    }
+
+    pub fn peek(&self, back: bool) -> Option<&Place> {
+        if back {
+            self.back.last()
+        } else {
+            self.forward.last()
+        }
+    }
+
     /// The place one step back (or forward), moving the current place the other way.
     pub fn step(&mut self, back: bool) -> Option<Place> {
         let (from, to) = if back {
@@ -57,5 +81,54 @@ impl History {
         }
         self.current = Some(place.clone());
         Some(place)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn cancelled_server_switch_keeps_the_history_step_available() {
+        let mut history = History::default();
+        let a = Place {
+            page: Page::Server,
+            server: Some("a".into()),
+            tab: Tab::Files,
+        };
+        let b = Place {
+            page: Page::Server,
+            server: Some("b".into()),
+            tab: Tab::Overview,
+        };
+        history.visit(a.clone());
+        history.visit(b.clone());
+
+        assert!(history.peek(true) == Some(&a));
+        assert!(history.current.as_ref() == Some(&b));
+        assert!(history.peek(false).is_none());
+        assert!(history.peek(true) == Some(&a));
+
+        assert!(history.step(true) == Some(a));
+        assert!(history.peek(false) == Some(&b));
+    }
+
+    #[::core::prelude::v1::test]
+    fn going_back_skips_a_deleted_server() {
+        let place = |page, server: Option<&str>| Place {
+            page,
+            server: server.map(str::to_owned),
+            tab: Tab::Overview,
+        };
+        let home = place(Page::Dashboard, None);
+        let list = place(Page::Servers, None);
+        let mut history = History::default();
+        history.visit(home.clone());
+        history.visit(list.clone());
+        history.visit(place(Page::Server, Some("gone")));
+        history.visit(list);
+
+        history.skip(true, |place| place.server.as_deref() != Some("gone"));
+        assert!(history.peek(true) == Some(&home));
     }
 }

@@ -67,7 +67,44 @@ impl Properties {
         list.busy = true;
         list.writing = true;
         list.feedback = Feedback::None;
-        let submitted = list.names.clone();
+        let generation = self.generation;
+        // Saving replaces the whole list, so first pick up players who were added or
+        // removed in the game since it was loaded.
+        run(
+            self.app.clone(),
+            page.load(),
+            json!([self.id]),
+            window,
+            cx,
+            move |this, result, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let list = &mut this.lists[page.index()];
+                match result.and_then(decode::<Vec<String>>) {
+                    Ok(disk) => {
+                        let saved = list.saved.as_deref().unwrap_or_default();
+                        let names = merge_players(disk, saved, &list.names);
+                        this.write_players(page, names, window, cx);
+                    }
+                    Err(message) => {
+                        list.busy = false;
+                        list.writing = false;
+                        list.feedback = Feedback::fail("save player list", message);
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn write_players(
+        &mut self,
+        page: Page,
+        submitted: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.generation;
         run(
             self.app.clone(),
@@ -84,6 +121,7 @@ impl Properties {
                 list.writing = false;
                 match result {
                     Ok(_) => {
+                        list.names.clone_from(&submitted);
                         list.saved = Some(submitted);
                         list.feedback = Feedback::Saved(match (page, this.online) {
                             (Page::Whitelist, _) => "Whitelist saved.",

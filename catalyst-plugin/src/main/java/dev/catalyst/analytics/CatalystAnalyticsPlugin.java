@@ -5,6 +5,7 @@ import dev.catalyst.analytics.command.AnalyticsCommand;
 import dev.catalyst.analytics.data.DataManager;
 import dev.catalyst.analytics.listener.*;
 import org.bukkit.Bukkit;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
@@ -37,6 +38,9 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
         // Support both new "tracking.*" and legacy "stats.*" config keys
         if (isTrackingEnabled("track-player-joins", "stats.player-join-leave")) {
             Bukkit.getPluginManager().registerEvents(new PlayerJoinLeaveListener(this), this);
+            // After /reload the players are still online and send no join event.
+            Bukkit.getOnlinePlayers().forEach(player ->
+                    dataManager.resumeSession(player.getUniqueId().toString(), player.getName()));
         }
         if (getConfig().getBoolean("stats.chat-messages", true)) {
             Bukkit.getPluginManager().registerEvents(new ChatListener(this), this);
@@ -82,8 +86,7 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
         }
 
         // Schedule periodic async saves for the desktop app.
-        int saveIntervalSeconds = getConfig().getInt("data.save-interval-seconds", 30);
-        long saveIntervalTicks = saveIntervalSeconds * 20L;
+        long saveIntervalTicks = intervalTicks(getConfig(), "data.save-interval-seconds", 30);
         Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> dataManager.saveAll(), saveIntervalTicks, saveIntervalTicks);
 
         // Schedule live playtime updates every 30 seconds (600 ticks)
@@ -102,7 +105,7 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
     public void onDisable() {
         // Save all data synchronously on shutdown
         if (dataManager != null) {
-            dataManager.saveAll();
+            dataManager.close();
         }
 
         // Unregister plugin channels
@@ -117,12 +120,23 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
      * Check if a tracking feature is enabled, supporting both new and legacy config keys.
      */
     public boolean isTrackingEnabled(String newKey, String legacyKey) {
-        // New tracking.* keys take priority
-        if (getConfig().contains("tracking." + newKey)) {
-            return getConfig().getBoolean("tracking." + newKey, true);
+        return isTrackingEnabled(getConfig(), newKey, legacyKey);
+    }
+
+    public static boolean isTrackingEnabled(ConfigurationSection config, String newKey, String legacyKey) {
+        String key = "tracking." + newKey;
+        if (config.contains(key, true)) {
+            return config.getBoolean(key, true);
         }
-        // Fall back to legacy stats.* keys
-        return getConfig().getBoolean(legacyKey, true);
+        if (config.contains(legacyKey, true)) {
+            return config.getBoolean(legacyKey, true);
+        }
+        return config.contains(key) ? config.getBoolean(key) : config.getBoolean(legacyKey, true);
+    }
+
+    /** Zero would run a task every tick and a negative interval only once, so both mean one second. */
+    public static long intervalTicks(ConfigurationSection config, String key, int defaultSeconds) {
+        return Math.max(1, config.getInt(key, defaultSeconds)) * 20L;
     }
 
     public static CatalystAnalyticsPlugin getInstance() {

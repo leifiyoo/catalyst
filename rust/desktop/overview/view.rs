@@ -28,6 +28,12 @@ impl Overview {
             )
             .child(
                 icon("export", "icons/download.svg", "Export as ZIP")
+                    .disabled(self.working || matches!(status, "Online" | "Starting" | "Stopping"))
+                    .tooltip(if matches!(status, "Online" | "Starting" | "Stopping") {
+                        "Stop the server before exporting."
+                    } else {
+                        "Export as ZIP"
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.export(w, cx))),
             )
             .when(active, |ui| {
@@ -77,7 +83,7 @@ impl Overview {
         let mut bar = row().gap_2().min_w_0();
         if let Some(address) = address {
             let hidden = design::addresses_hidden(cx) && !self.reveal;
-            bar = bar.child(address_chip(address, hidden, p));
+            bar = bar.child(address_chip(address, hidden, online && !sharing, p));
             if design::addresses_hidden(cx) {
                 bar = bar.child(
                     Button::new("reveal-address")
@@ -185,17 +191,15 @@ impl Render for Overview {
                         })
                     })
                     .children(self.logs.iter().enumerate().map(|(index, line)| {
-                        let color = match text(line, "type") {
-                            "stderr" => p.danger,
-                            "system" => p.muted,
-                            _ => p.text,
+                        let color = match line.kind {
+                            console::Kind::Error => p.danger,
+                            console::Kind::System => p.muted,
+                            console::Kind::Output => p.text,
                         };
                         // One selectable run per line, time included, so copied text
                         // reads like the log file. Lines never shrink: the scroll column
                         // would squeeze a wrapped line to its minimum height and the next
                         // line would paint over it.
-                        let (body, highlights) =
-                            console::selectable(clock(line), text(line, "text"), color, p.tertiary);
                         div()
                             .w_full()
                             .flex_shrink_0()
@@ -204,9 +208,12 @@ impl Render for Overview {
                             .child(
                                 // Each line is its own run; the window's selection joins
                                 // them in reading order when a drag crosses lines.
-                                gpui_kit::base::SelectableText::new(("console-line", index), body)
-                                    .document_order(index as u64)
-                                    .highlights(highlights),
+                                gpui_kit::base::SelectableText::new(
+                                    ("console-line", index),
+                                    line.text.clone(),
+                                )
+                                .document_order(index as u64)
+                                .highlights(line.highlights(p.tertiary)),
                             )
                     })),
             )
@@ -271,11 +278,16 @@ impl Render for Overview {
 /// The server address as a quiet chip; clicking copies it.
 /// The join address as a copy button; copying always gives the real address, even
 /// while it is masked on screen.
-fn address_chip(address: String, hidden: bool, p: Palette) -> Button {
+fn address_chip(address: String, hidden: bool, configured: bool, p: Palette) -> Button {
     let shown = if hidden {
         design::mask_address(&address)
     } else {
         address.clone()
+    };
+    let shown = if configured {
+        format!("Configured: {shown}")
+    } else {
+        shown
     };
     Button::new("copy-address")
         .ghost()
@@ -284,7 +296,11 @@ fn address_chip(address: String, hidden: bool, p: Palette) -> Button {
         .px_4()
         .bg(p.panel)
         .accessibility_label("Copy address")
-        .tooltip("Copy address")
+        .tooltip(if configured {
+            "Copy configured address. Port changes take effect after restart."
+        } else {
+            "Copy address"
+        })
         .child(
             row()
                 .gap_2()
@@ -297,12 +313,4 @@ fn address_chip(address: String, hidden: bool, p: Palette) -> Button {
                 .child(typography(TypeRole::RowTitle).child(shown)),
         )
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(address.clone())))
-}
-
-pub(super) fn clock(line: &Value) -> &str {
-    let stamp = text(line, "timestamp");
-    stamp
-        .split_once('T')
-        .and_then(|(_, time)| time.get(..8))
-        .unwrap_or(stamp)
 }

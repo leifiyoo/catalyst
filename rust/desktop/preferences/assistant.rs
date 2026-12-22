@@ -56,6 +56,8 @@ struct Proposal {
     data: Value,
     undo: bool,
     state: ActionState,
+    /// Why the engine refused or failed the change.
+    problem: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,7 @@ impl Proposal {
                 data,
                 undo,
                 state: ActionState::Proposed,
+                problem: None,
             })
     }
 
@@ -341,21 +344,41 @@ impl Assistant {
             move |this, result, _, cx| {
                 this.applying = false;
                 let proposal = &mut this.messages[message].proposals[action];
-                if let Ok(mut response) = result
-                    && ok(&response)
-                {
-                    proposal.state = ActionState::Applied;
-                    if let Some(undo) =
-                        Proposal::new(response["undoAction"].take(), proposal.target(), true)
-                    {
-                        this.messages[message].proposals.push(undo);
+                match result {
+                    Ok(mut response) if ok(&response) => {
+                        proposal.state = ActionState::Applied;
+                        if let Some(undo) =
+                            Proposal::new(response["undoAction"].take(), proposal.target(), true)
+                        {
+                            this.messages[message].proposals.push(undo);
+                        }
                     }
-                } else {
-                    proposal.state = ActionState::Failed;
+                    result => {
+                        proposal.state = ActionState::Failed;
+                        proposal.problem = result.err();
+                    }
                 }
                 cx.notify();
             },
         );
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_proposed_file_is_shown_in_full_and_sent_back_unchanged() {
+        let action = json!({
+            "id": "writeServerFile:config/a.yml", "kind": "writeServerFile", "serverId": "one",
+            "relativePath": "config/a.yml", "content": "a: 1\nb: 2\n",
+            "requiresConfirmation": true, "basedOn": "fingerprint",
+        });
+        let proposal = Proposal::new(action.clone(), "one", false).expect("a valid proposal");
+        assert_eq!(proposal.data, action);
+        assert_eq!(proposal.preview().1, "a: 1\nb: 2\n");
+        assert!(Proposal::new(action, "two", false).is_none());
     }
 }
