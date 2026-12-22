@@ -23,6 +23,8 @@ fetch() {
 main() {
   repo="leifiyoo/catalyst"
   dir="${CATALYST_INSTALL_DIR:-$HOME/.local/bin}"
+  # PATH entries are compared as text, and most have no slash at the end.
+  if [ "$dir" != / ]; then dir="${dir%/}"; fi
 
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64 | Linux-amd64) platform=linux-x64 ;;
@@ -49,7 +51,7 @@ main() {
   fetch "$base/$archive" "$work/$archive"
   fetch "$base/SHA256SUMS" "$work/SHA256SUMS"
 
-  expected=$(grep " $archive$" "$work/SHA256SUMS" | cut -d ' ' -f 1)
+  expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS")
   if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum "$work/$archive" | cut -d ' ' -f 1)
   else
