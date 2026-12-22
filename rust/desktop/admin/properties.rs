@@ -320,11 +320,8 @@ impl Properties {
     }
 
     pub fn dirty(&self, cx: &gpui_kit::App) -> bool {
-        self.properties_dirty(cx)
-            || self.lists.iter().any(|list| {
-                list.dirty()
-                    || (!self.clear_player_inputs && !list.input.read(cx).value().trim().is_empty())
-            })
+        // A name that was typed but not added is no edit: nothing on the page could save it.
+        self.properties_dirty(cx) || self.lists.iter().any(Players::dirty)
     }
 
     pub fn mutating(&self) -> bool {
