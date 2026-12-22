@@ -424,7 +424,18 @@ fn the_editor_scrolls_sideways_and_keeps_untouched_line_breaks() {
 #[test]
 fn a_file_that_is_not_text_cannot_be_overwritten() {
     let (_dir, mut tui) = tui();
-    open_editor(&mut tui, "level\u{fffd}data");
+    let open = |tui: &mut Tui, lossy: bool| {
+        key(tui, KeyCode::Enter);
+        let file = json!({"content": "level\u{fffd}data", "lossy": lossy});
+        complete(tui, "readServerFile", Ok(file));
+    };
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    complete(&mut tui, "listServerFiles", Ok(json!([{"name": "x"}])));
+    open(&mut tui, false);
+    assert!(!screen(&mut tui, 80, 24).contains("read-only"));
+    key(&mut tui, KeyCode::Esc);
+    open(&mut tui, true);
     tui.paste("typed");
     ctrl(&mut tui, 's');
     assert_eq!(pending(&tui), 0);

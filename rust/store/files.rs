@@ -560,7 +560,10 @@ pub(super) fn edit(
     match action {
         "readServerFile" => {
             let contents = read_contents(&path, MAX_EDITOR_BYTES)?;
-            return Ok(json!({"success": true, "content": String::from_utf8_lossy(&contents)}));
+            let content = String::from_utf8_lossy(&contents);
+            // A text file may contain U+FFFD itself, so only the bytes tell whether any were lost.
+            let lossy = matches!(content, Cow::Owned(_));
+            return Ok(json!({"success": true, "content": content, "lossy": lossy}));
         }
         "createServerFile" => {
             require_new_destination(&path)?;
@@ -865,6 +868,12 @@ mod tests {
         fs::write(&path, [b'a', 0xff])?;
         let read = app.call("readServerFile", &json!(["test", "config.txt"]))?;
         assert_eq!(read["content"], "a\u{fffd}");
+        assert_eq!(read["lossy"], true);
+        fs::write(&path, "a\u{fffd}")?;
+        let text = app.call("readServerFile", &json!(["test", "config.txt"]))?;
+        assert_eq!(text["content"], read["content"]);
+        assert_eq!(text["lossy"], false);
+        fs::write(&path, [b'a', 0xff])?;
         let error = app
             .call(
                 "writeServerFile",

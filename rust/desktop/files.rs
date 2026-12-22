@@ -377,6 +377,7 @@ impl Files {
                 this.editor_error = match result {
                     Ok(mut value) => match value["content"].take() {
                         Value::String(content) => {
+                            let lossy = value["lossy"].as_bool() == Some(true);
                             let input = cx.new(|cx| {
                                 EditorState::new(window, cx).default_value(content.clone())
                             });
@@ -396,7 +397,7 @@ impl Files {
                                 input,
                                 revision: 0,
                                 saved_revision: 0,
-                                lossy: content.contains(char::REPLACEMENT_CHARACTER),
+                                lossy,
                                 saved_content: content,
                                 _changes: changes,
                             });

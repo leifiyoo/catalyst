@@ -42,7 +42,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    fn new(path: String, content: &str) -> Self {
+    fn new(path: String, content: &str, read_only: bool) -> Self {
         let mut lines: Vec<Vec<char>> = content
             .split('\n')
             .map(|line| line.chars().collect())
@@ -60,7 +60,7 @@ impl Editor {
             top: 0,
             left: 0,
             breaks,
-            read_only: content.contains('\u{fffd}'),
+            read_only,
             dirty: false,
             quitting: false,
             expected: content.to_owned(),
@@ -289,7 +289,10 @@ impl Tui {
             s.files.opening = false;
             match r {
                 Ok(value) => match value["content"].as_str() {
-                    Some(content) => s.files.editor = Some(Editor::new(path, content)),
+                    Some(content) => {
+                        let lossy = value["lossy"].as_bool() == Some(true);
+                        s.files.editor = Some(Editor::new(path, content, lossy));
+                    }
                     None => t.fail("Could not read the file contents."),
                 },
                 Err(error) => t.fail(error),
