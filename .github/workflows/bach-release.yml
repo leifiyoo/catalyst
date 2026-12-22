@@ -415,6 +415,11 @@ jobs:
 
           tag=latest
           if [ "$LATEST" = false ]; then tag=backport; fi
+          # Publishing an existing release later must not move "latest" back to an older version.
+          if [ "$NPM_ONLY" = true ] &&
+            [ "$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" != "$RELEASE_TAG" ]; then
+            tag=backport
+          fi
           if jq -e .isPrerelease <<< "$release" >/dev/null; then tag=next; fi
           packages=(@catalystmc/cli-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64} catalyst-mc)
           # npm names the tarball of @scope/name scope-name. Without ./ npm publish looks on GitHub.
