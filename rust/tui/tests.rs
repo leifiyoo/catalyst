@@ -547,6 +547,40 @@ fn a_file_that_never_opens_can_be_left() {
 }
 
 #[test]
+fn a_shorter_property_list_keeps_a_row_selected() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Properties);
+    tui.props_enter();
+    let many: Vec<_> = (0..40)
+        .map(|n| json!({"key": format!("extra-{n}"), "value": "text"}))
+        .collect();
+    complete(&mut tui, "getServerProperties", Ok(json!(many)));
+    for _ in 0..10 {
+        key(&mut tui, KeyCode::PageDown);
+    }
+    tui.props_enter();
+    complete(&mut tui, "getServerProperties", Ok(json!([])));
+    key(&mut tui, KeyCode::Enter);
+    assert!(tui.modal.is_some() || pending(&tui) == 1);
+}
+
+#[test]
+fn a_version_picker_waits_for_the_open_dialog() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Content);
+    tui.content_enter();
+    complete(&mut tui, "listModrinthInstalls", Ok(json!([])));
+    let hit = json!({"projectId": "example", "title": "Example"});
+    complete(&mut tui, "searchModrinth", Ok(json!({"hits": [hit]})));
+    key(&mut tui, KeyCode::Enter);
+    key(&mut tui, KeyCode::Char('?'));
+    complete(&mut tui, "listModrinthVersions", Ok(json!([{"id": "v1"}])));
+    assert!(matches!(tui.modal, Some(Modal::Text { .. })));
+    key(&mut tui, KeyCode::Esc);
+    assert!(matches!(tui.modal, Some(Modal::Select { .. })));
+}
+
+#[test]
 fn a_late_answer_does_not_replace_a_newer_one() {
     let (_dir, mut tui) = tui();
     tab(&mut tui, Tab::Files);

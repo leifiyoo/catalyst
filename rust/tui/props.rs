@@ -95,13 +95,11 @@ impl Props {
             .map(|index| self.items[*index]["key"].clone());
         self.items = with_defaults(items);
         self.loaded = true;
-        if let Some(row) = self
-            .shown()
+        let shown = self.shown();
+        self.selected = shown
             .iter()
             .position(|index| Some(&self.items[*index]["key"]) == selected.as_ref())
-        {
-            self.selected = row;
-        }
+            .unwrap_or_else(|| self.selected.min(shown.len().saturating_sub(1)));
     }
 
     fn shown(&self) -> Vec<usize> {
@@ -135,8 +133,7 @@ impl Tui {
             if let (Ok(Value::Array(items)), Some(s)) =
                 (r, t.server.as_mut().filter(|s| s.id == id))
             {
-                s.props.items = with_defaults(items);
-                s.props.loaded = true;
+                s.props.replace(items);
             }
         });
     }
