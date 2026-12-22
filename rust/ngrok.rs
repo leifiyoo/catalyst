@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Child, Stdio},
@@ -41,6 +41,7 @@ struct Tunnel {
 const BINARY: &str = if cfg!(windows) { "ngrok.exe" } else { "ngrok" };
 /// The ngrok agent is about 30 MB; this only stops a broken download from filling the disk.
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn binary(app: &App) -> PathBuf {
@@ -174,20 +175,79 @@ fn redact(message: &str, token: &str) -> String {
     message.replace(token, "[redacted]")
 }
 
-fn configure_at(app: &App, token: &str, path: &Path) -> Result<()> {
-    fs::create_dir_all(path.parent().context("No ngrok configuration directory")?)?;
-    let result = util::command(binary(app))
-        .args(["config", "add-authtoken", token, "--config"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()?;
-    if result.status.success() {
-        // ngrok keeps the mode of a file Catalyst created, which others may be able to read.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+/// The configuration with its authtoken replaced or added; everything else stays as it is.
+fn with_token(contents: &str, token: &str) -> String {
+    let key = |line: &str| {
+        line.trim_start()
+            .split_once(':')
+            .map(|(key, value)| (key.trim_end().to_owned(), value.trim().to_owned()))
+    };
+    let mut lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    let position = |lines: &[String], names: &[&str]| {
+        lines
+            .iter()
+            .position(|line| key(line).is_some_and(|(key, _)| names.contains(&key.as_str())))
+    };
+    if let Some(index) = position(&lines, &["authtoken", "auth_token"]) {
+        let line = &lines[index];
+        let indent = &line[..line.len() - line.trim_start().len()];
+        lines[index] = format!("{indent}authtoken: {token}");
+    } else {
+        // Version 3 files keep the token in their "agent" section, older ones at the top level.
+        let version = lines
+            .iter()
+            .filter_map(|line| key(line))
+            .find(|(key, _)| key == "version")
+            .map(|(_, version)| version);
+        if version.is_some_and(|version| version.trim_matches(['\'', '"']).starts_with('3')) {
+            let agent = position(&lines, &["agent"]).unwrap_or_else(|| {
+                lines.push("agent:".into());
+                lines.len() - 1
+            });
+            let indent = lines
+                .get(agent + 1)
+                .map(|line| line.len() - line.trim_start().len())
+                .filter(|indent| *indent > 0)
+                .unwrap_or(4);
+            lines.insert(
+                agent + 1,
+                format!("{}authtoken: {token}", " ".repeat(indent)),
+            );
+        } else {
+            if position(&lines, &["version"]).is_none() {
+                lines.insert(0, "version: 2".into());
+            }
+            lines.push(format!("authtoken: {token}"));
         }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Writes the token into the configuration itself instead of passing it to
+/// `ngrok config add-authtoken`, because every program can read the arguments of another one.
+fn configure_at(app: &App, token: &str, path: &Path) -> Result<()> {
+    let directory = path.parent().context("No ngrok configuration directory")?;
+    fs::create_dir_all(directory)?;
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    // Temporary files are private to this user on Unix, and the mode stays after the rename.
+    let mut staged = tempfile::Builder::new()
+        .suffix(".yml")
+        .tempfile_in(directory)?;
+    staged.write_all(with_token(&contents, token).as_bytes())?;
+    staged.as_file().sync_all()?;
+    let result = util::output(
+        util::command(binary(app))
+            .args(["config", "check", "--config"])
+            .arg(staged.path()),
+        CONFIG_TIMEOUT,
+    )
+    .context("Ngrok could not check the configuration")?;
+    if result.status.success() {
+        staged.persist(path).map_err(|error| error.error)?;
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&result.stderr);
@@ -615,6 +675,30 @@ mod tests {
             "Token [redacted] rejected: [redacted]"
         );
         assert_eq!(parse_token("authtoken: # empty\n"), None);
+    }
+
+    #[test]
+    fn saving_a_token_keeps_the_rest_of_the_configuration() {
+        for (before, after) in [
+            ("", "version: 2\nauthtoken: new\n"),
+            ("version: 2\n", "version: 2\nauthtoken: new\n"),
+            (
+                "version: 2\nauthtoken: old # mine\nregion: eu\n",
+                "version: 2\nauthtoken: new\nregion: eu\n",
+            ),
+            (
+                "version: \"3\"\nagent:\n  authtoken: old\n  region: eu\n",
+                "version: \"3\"\nagent:\n  authtoken: new\n  region: eu\n",
+            ),
+            (
+                "version: 3\nagent:\n  region: eu\n",
+                "version: 3\nagent:\n  authtoken: new\n  region: eu\n",
+            ),
+            ("version: 3\n", "version: 3\nagent:\n    authtoken: new\n"),
+        ] {
+            assert_eq!(with_token(before, "new"), after);
+            assert_eq!(parse_token(&with_token(before, "new")), Some("new"));
+        }
     }
 
     #[test]
