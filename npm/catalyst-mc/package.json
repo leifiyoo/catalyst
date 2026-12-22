@@ -17,10 +17,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "catalyst-mc-linux-x64": "0.0.0",
-    "catalyst-mc-linux-arm64": "0.0.0",
-    "catalyst-mc-darwin-x64": "0.0.0",
-    "catalyst-mc-darwin-arm64": "0.0.0",
-    "catalyst-mc-win32-x64": "0.0.0"
+    "@catalystmc/cli-linux-x64": "0.0.0",
+    "@catalystmc/cli-linux-arm64": "0.0.0",
+    "@catalystmc/cli-darwin-x64": "0.0.0",
+    "@catalystmc/cli-darwin-arm64": "0.0.0",
+    "@catalystmc/cli-win32-x64": "0.0.0"
   }
 }

@@ -30,7 +30,7 @@ if (major < 11 || (major === 11 && minor < 15)) {
   process.exit(1);
 }
 
-const names = [...Object.keys(manifest.optionalDependencies), manifest.name];
+const names = [manifest.name, ...Object.keys(manifest.optionalDependencies)];
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "catalyst-npm-"));
 try {
   for (const name of names) {

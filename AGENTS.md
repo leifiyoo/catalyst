@@ -17,7 +17,7 @@ Catalyst is a native Rust desktop manager for Minecraft servers. The desktop use
 - `rust/store.rs`, `rust/store/`, `rust/backups.rs`, and `rust/backups/`: JSON server registry, server files, import/export, and scheduled or manual backups.
 - `rust/modrinth.rs`, `rust/ngrok.rs`, and `rust/extras/`: external integrations.
 - `rust/tui/`: the `catalyst-tui` terminal app (ratatui), built with `--no-default-features` on Linux and servers. It calls the same `App::call` actions as the desktop; run work through `Tui::run`, never on the UI thread.
-- `npm/` and `scripts/install.sh`: how the terminal app ships. The release workflow builds static musl Linux, macOS and Windows executables, attaches them to the GitHub release and publishes `catalyst-mc` plus one `catalyst-mc-<platform>` package per executable to npm.
+- `npm/` and `scripts/install.sh`: how the terminal app ships. The release workflow builds static musl Linux, macOS and Windows executables, attaches them to the GitHub release and publishes `catalyst-mc` plus one `@catalystmc/cli-<platform>` package per executable to npm.
 - `rust/desktop/`: retained GPUI views. Use `design.rs` for typography and color roles. Run disk, network, and process work off the UI thread through `service::run`.
 - `catalyst-plugin/`: Java plugin source. `resources/plugins/CatalystAnalytics.jar` is embedded in the desktop executable and installed into supported servers when enabled.
 

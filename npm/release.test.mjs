@@ -45,7 +45,7 @@ for (const platform of ["win32", "linux"]) {
       };
     }, {
       resolve(name) {
-        assert.equal(name, `catalyst-mc-${platform}-x64/bin/${bin}`);
+        assert.equal(name, `@catalystmc/cli-${platform}-x64/bin/${bin}`);
         return bin;
       },
     });
@@ -70,7 +70,7 @@ test("npm tarballs contain the license and launcher dependencies", (t) => {
     fs.writeFileSync(path.join(folder, executable), '#!/bin/sh\necho "Catalyst 2.1.0"\n');
   }
   execFileSync(process.execPath, [fs.realpathSync(pack), version, binaries, out]);
-  const names = platforms.map((platform) => `catalyst-mc-${platform}`);
+  const names = platforms.map((platform) => `@catalystmc/cli-${platform}`);
   const manifest = JSON.parse(fs.readFileSync(path.join(out, "catalyst-mc", "package.json")));
   assert.deepEqual(manifest.optionalDependencies, Object.fromEntries(names.map((name) => [name, version])));
 
@@ -87,14 +87,14 @@ test("npm tarballs contain the license and launcher dependencies", (t) => {
     }));
     // npm 12 keys the report by package name; older versions return a list.
     const [tarball] = Object.values(report);
-    assert.equal(tarball.filename, `${name}-${version}.tgz`);
+    assert.equal(tarball.filename, `${name.replace("@", "").replace("/", "-")}-${version}.tgz`);
     assert.ok(tarball.files.some((file) => file.path === "LICENSE"));
   }
 
-  const target = `catalyst-mc-${process.platform}-${process.arch}`;
+  const target = `@catalystmc/cli-${process.platform}-${process.arch}`;
   if (process.platform !== "win32" && names.includes(target)) {
     const modules = path.join(out, "catalyst-mc", "node_modules");
-    fs.mkdirSync(modules);
+    fs.mkdirSync(path.dirname(path.join(modules, target)), { recursive: true });
     fs.symlinkSync(path.join(out, target), path.join(modules, target), "dir");
     const entry = path.join(out, "catalyst-mc", "bin", "catalyst.js");
     assert.equal(execFileSync(process.execPath, [entry, "--version"], { encoding: "utf8" }).trim(),

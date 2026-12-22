@@ -275,7 +275,7 @@ jobs:
         run: |
           node npm/pack.mjs "$VERSION" binaries npm-out
           mkdir -p npm-tarballs
-          for package in npm-out/*/; do (cd "$package" && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-tarballs"); done
+          for package in npm-out/@catalystmc/*/ npm-out/catalyst-mc/; do (cd "$package" && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-tarballs"); done
 
       - name: Keep the npm tarballs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -411,16 +411,18 @@ jobs:
             exit 1
           fi
           VERSION=${RELEASE_TAG#v}
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir npm-tarballs --pattern "catalyst-mc*-$VERSION.tgz"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir npm-tarballs --pattern "catalyst*-$VERSION.tgz"
 
           tag=latest
           if [ "$LATEST" = false ]; then tag=backport; fi
           if jq -e .isPrerelease <<< "$release" >/dev/null; then tag=next; fi
-          packages=(catalyst-mc-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64} catalyst-mc)
+          packages=(@catalystmc/cli-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64} catalyst-mc)
+          # npm names the tarball of @scope/name scope-name. Without ./ npm publish looks on GitHub.
+          tarball() { local file=${1#@}; echo "./npm-tarballs/${file//\//-}-$VERSION.tgz"; }
           for name in "${packages[@]}"; do
-            file="npm-tarballs/$name-$VERSION.tgz"
+            file=$(tarball "$name")
             if ! tar -xOzf "$file" package/package.json | jq -e --arg name "$name" --arg version "$VERSION" '.name == $name and .version == $version' >/dev/null; then
-              echo "::error::The GitHub release needs a valid $name-$VERSION.tgz asset."
+              echo "::error::The GitHub release needs a valid ${file##*/} asset."
               exit 1
             fi
           done
@@ -428,6 +430,6 @@ jobs:
             if [ "$(npm view "$name@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
               echo "$name@$VERSION is already on npm."
             else
-              npm publish "npm-tarballs/$name-$VERSION.tgz" --access public --provenance --tag "$tag"
+              npm publish "$(tarball "$name")" --access public --provenance --tag "$tag"
             fi
           done

@@ -17,10 +17,10 @@ if (!supported.includes(target)) {
 const name = process.platform === "win32" ? "catalyst-tui.exe" : "catalyst-tui";
 let binary;
 try {
-  binary = require.resolve(`catalyst-mc-${target}/bin/${name}`);
+  binary = require.resolve(`@catalystmc/cli-${target}/bin/${name}`);
 } catch {
   console.error(
-    `The catalyst-mc-${target} package is missing. Reinstall with optional dependencies enabled:\n` +
+    `The @catalystmc/cli-${target} package is missing. Reinstall with optional dependencies enabled:\n` +
       "  npm install -g catalyst-mc"
   );
   process.exit(1);

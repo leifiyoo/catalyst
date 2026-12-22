@@ -4,7 +4,7 @@
 //
 // <binaries> holds one folder per platform (linux-x64, linux-arm64, darwin-x64,
 // darwin-arm64, win32-x64), each with the catalyst-tui executable. Every platform
-// found becomes catalyst-mc-<platform> in <out>, next to the catalyst-mc launcher.
+// found becomes @catalystmc/cli-<platform> in <out>, next to the catalyst-mc launcher.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -41,7 +41,7 @@ for (const [platform, { os, cpu }] of Object.entries(platforms)) {
     console.warn(`No binary for ${platform}, skipping it.`);
     continue;
   }
-  const name = `catalyst-mc-${platform}`;
+  const name = `@catalystmc/cli-${platform}`;
   const folder = path.join(out, name);
   fs.mkdirSync(path.join(folder, "bin"), { recursive: true });
   fs.copyFileSync(source, path.join(folder, "bin", file));

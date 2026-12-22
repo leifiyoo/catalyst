@@ -6,6 +6,6 @@
 
 ## Publishing to npm
 
-The workflow publishes through npm's [trusted publishing](https://docs.npmjs.com/trusted-publishers), so the repository stores no npm token. npm only offers that for packages that exist. Before the first release, run `npm login` and `node npm/setup.mjs` with an account that has two-factor authentication. The script reserves `catalyst-mc` and its five `catalyst-mc-<platform>` packages with an empty 0.0.0 and connects them to `bach-release.yml`. Run the release within two days, because npm drops a connection that hasn't published by then. Running the script again is safe for the packages; remove an expired connection on npmjs.com first.
+The workflow publishes through npm's [trusted publishing](https://docs.npmjs.com/trusted-publishers), so the repository stores no npm token. npm only offers that for packages that exist. Before the first release, run `npm login` and `node npm/setup.mjs` with an account that has two-factor authentication. The script reserves `catalyst-mc` and its five `@catalystmc/cli-<platform>` packages with an empty 0.0.0 and connects them to `bach-release.yml`. Run the release within two days, because npm drops a connection that hasn't published by then. Running the script again is safe for the packages; remove an expired connection on npmjs.com first.
 
 If only the npm step fails, dispatch the workflow again with `npm_release_tag`. Versions that npm already has are skipped.
