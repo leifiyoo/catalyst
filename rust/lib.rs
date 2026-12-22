@@ -17,6 +17,8 @@ mod store;
 mod updates;
 pub mod util;
 
+pub use backups::{DEFAULT_BACKUP_HOURS, valid_backup_interval};
+
 pub struct App {
     root: PathBuf,
     http: reqwest::blocking::Client,

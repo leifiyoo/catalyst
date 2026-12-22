@@ -584,6 +584,23 @@ fn restore_confirmation_shows_its_keys() {
 }
 
 #[test]
+fn backup_interval_rejects_values_that_would_stop_the_schedule() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Backups);
+    for (typed, saved) in [("NaN", false), ("inf", false), ("0", false), ("12", true)] {
+        key(&mut tui, KeyCode::Char('a'));
+        key(&mut tui, KeyCode::Down);
+        key(&mut tui, KeyCode::Enter);
+        key(&mut tui, KeyCode::Backspace);
+        tui.paste(typed);
+        key(&mut tui, KeyCode::Enter);
+        assert_eq!(pending(&tui), usize::from(saved), "{typed}");
+    }
+    let args = complete(&mut tui, "updateServerSettings", Ok(json!({})));
+    assert_eq!(args[1]["backupConfig"]["intervalHours"], 12.0);
+}
+
+#[test]
 fn paste_inserts_lines_only_in_the_file_editor() {
     let (_dir, mut tui) = tui();
     tab(&mut tui, Tab::Console);

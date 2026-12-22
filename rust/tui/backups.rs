@@ -2,6 +2,7 @@ use crate::{
     app::Tui,
     ui::{self, ACCENT, Modal, bytes, dim, kv, list},
 };
+use catalyst::{DEFAULT_BACKUP_HOURS, valid_backup_interval};
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent},
@@ -131,9 +132,11 @@ impl Tui {
             KeyCode::Char('a') => {
                 let record = self.record(&id).cloned().unwrap_or_default();
                 let enabled = record["backupConfig"]["enabled"].as_bool() == Some(true);
-                let hours = record["backupConfig"]["intervalHours"]
-                    .as_f64()
-                    .unwrap_or(6.0);
+                let hours = match record["backupConfig"]["intervalHours"].as_f64() {
+                    Some(hours) => hours,
+                    None if enabled => DEFAULT_BACKUP_HOURS,
+                    None => 6.0,
+                };
                 self.modal = Some(Modal::select(
                     "Automatic backups",
                     vec![
@@ -164,8 +167,8 @@ impl Tui {
                                     let Ok(value) = text.parse::<f64>() else {
                                         return t.fail("Invalid number");
                                     };
-                                    if value < 0.1 {
-                                        return t.fail("Too short");
+                                    if !valid_backup_interval(value) {
+                                        return t.fail("Enter 0.1 to 8760 hours");
                                     }
                                     let config =
                                         json!({"enabled": enabled, "intervalHours": value});
@@ -197,7 +200,8 @@ impl Tui {
         let config = record.map(|r| &r["backupConfig"]).filter(|c| c.is_object());
         let schedule = match config {
             Some(c) if c["enabled"].as_bool() == Some(true) => {
-                format!("every {} h", c["intervalHours"].as_f64().unwrap_or(0.0))
+                let hours = c["intervalHours"].as_f64().unwrap_or(DEFAULT_BACKUP_HOURS);
+                format!("every {hours} h")
             }
             _ => "off".into(),
         };

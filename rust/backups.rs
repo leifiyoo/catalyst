@@ -16,6 +16,13 @@ use archive::{BackupEntry, Kind};
 
 /// Pause after a failed automatic backup, so a lasting problem doesn't archive the world nonstop.
 const RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+/// Used when the schedule is on but has no valid interval.
+pub const DEFAULT_BACKUP_HOURS: f64 = 24.0;
+
+/// Whether automatic backups can run every `hours`: from 6 minutes to a year.
+pub fn valid_backup_interval(hours: f64) -> bool {
+    (0.1..=8760.0).contains(&hours)
+}
 
 #[derive(Default)]
 pub struct Backups {
@@ -414,9 +421,9 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
 
 fn is_due(server: &Value, now: DateTime<Utc>) -> bool {
     let config = &server["backupConfig"];
-    let Some(hours) = config["intervalHours"].as_f64() else {
-        return false;
-    };
+    let hours = config["intervalHours"]
+        .as_f64()
+        .unwrap_or(DEFAULT_BACKUP_HOURS);
     if config["enabled"] != true {
         return false;
     }
@@ -505,6 +512,13 @@ mod tests {
         assert!(is_due(&server, now), "a wrong clock stopped the schedule");
         server["backupConfig"]["lastBackupAt"] = json!("not a date");
         assert!(!is_due(&server, now));
+        // Older versions of the terminal app stored "NaN" as null.
+        server["backupConfig"]["intervalHours"] = Value::Null;
+        server["backupConfig"]["lastBackupAt"] = json!("2026-04-03T09:00:00Z");
+        assert!(
+            is_due(&server, now),
+            "a missing interval stopped the schedule"
+        );
         server["backupConfig"]["lastBackupAt"] = Value::Null;
         server["backupConfig"]["enabled"] = json!(false);
         assert!(!is_due(&server, now));
