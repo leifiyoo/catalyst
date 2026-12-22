@@ -384,25 +384,22 @@ jobs:
       - name: Publish to npm
         shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.npm_release_tag || format('v{0}', needs.release.outputs.version) }}
           NPM_ONLY: ${{ inputs.npm_release_tag != '' }}
           LATEST: ${{ inputs.latest }}
         run: |
-          # Without a token npm signs in through trusted publishing, which it only
-          # offers for packages that already exist.
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            found=$(curl -s -o /dev/null -w '%{http_code}' https://registry.npmjs.org/catalyst-mc || true)
-            if [ "$found" = 404 ]; then
-              message="The first npm release needs the NPM_TOKEN secret. See .github/workflows/README.md."
-              if [ "$NPM_ONLY" = true ]; then
-                echo "::error::$message"
-                exit 1
-              fi
-              echo "::warning::catalyst-mc wasn't published to npm. $message"
-              exit 0
+          # npm signs this workflow in through trusted publishing, which it only offers
+          # for packages that npm/setup.mjs has created.
+          found=$(curl -s -o /dev/null -w '%{http_code}' https://registry.npmjs.org/catalyst-mc || true)
+          if [ "$found" = 404 ]; then
+            message="npm isn't set up yet. Run node npm/setup.mjs, then publish with npm_release_tag."
+            if [ "$NPM_ONLY" = true ]; then
+              echo "::error::$message"
+              exit 1
             fi
+            echo "::warning::catalyst-mc wasn't published to npm. $message"
+            exit 0
           fi
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Enter a release tag like v2.1.0."

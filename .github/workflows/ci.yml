@@ -49,6 +49,7 @@ jobs:
         run: |
           node --check npm/catalyst-mc/bin/catalyst.js
           node --check npm/pack.mjs
+          node --check npm/setup.mjs
           sh -n scripts/install.sh
           node --test npm/release.test.mjs
 

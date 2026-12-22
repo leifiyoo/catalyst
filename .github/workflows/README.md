@@ -6,12 +6,6 @@
 
 ## Publishing to npm
 
-`catalyst-mc` and its five `catalyst-mc-<platform>` packages are created by their first release. npm only offers trusted publishing for packages that exist, so the first release needs a token:
-
-1. Create an npm account with two-factor authentication.
-2. Create a granular access token with **Bypass two-factor authentication**, **Read and write (publish and stage)** for **All Packages**, and a short expiry.
-3. Store it with `gh secret set NPM_TOKEN -R leifiyoo/catalyst` and run the release.
-
-Later releases can use trusted publishing, which needs no stored token. Set it up shortly before a release, because npm drops a new trusted publisher that hasn't published within two days. For each of the six packages, run `npm trust github <package> --repo leifiyoo/catalyst --file bach-release.yml --allow-publish` with npm 11.15 or newer. After that release succeeds, remove the `NPM_TOKEN` secret and revoke the token on npmjs.com.
+The workflow publishes through npm's [trusted publishing](https://docs.npmjs.com/trusted-publishers), so the repository stores no npm token. npm only offers that for packages that exist. Before the first release, run `npm login` and `node npm/setup.mjs` with an account that has two-factor authentication. The script reserves `catalyst-mc` and its five `catalyst-mc-<platform>` packages with an empty 0.0.0 and connects them to `bach-release.yml`. Run the release within two days, because npm drops a connection that hasn't published by then. Running the script again is safe for the packages; remove an expired connection on npmjs.com first.
 
 If only the npm step fails, dispatch the workflow again with `npm_release_tag`. Versions that npm already has are skipped.

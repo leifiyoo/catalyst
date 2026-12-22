@@ -77,7 +77,7 @@ Copy-Item target/release/catalyst.exe, build/catalyst.bach-managed, LICENSE dist
 bach build --strict
 ```
 
-The [Release workflow](.github/workflows/bach-release.yml) builds and checks the installer and all five terminal targets (Linux and macOS x64/arm64, Windows x64) before publishing the installer, update feed and terminal downloads together. Set the `NPM_TOKEN` repository secret with publishing access to the npm packages. A normal release skips npm publishing with a warning when the secret is missing. To build and package 2.1.0 without pushing a release commit or publishing, run `gh workflow run bach-release.yml -f version=2.1.0 -f dry_run=true` on a branch containing the updated workflow.
+The [Release workflow](.github/workflows/bach-release.yml) builds and checks the installer and all five terminal targets (Linux and macOS x64/arm64, Windows x64) before publishing the installer, update feed and terminal downloads together. It publishes to npm without a stored token once `node npm/setup.mjs` has connected the packages, and skips npm with a warning before that. To build and package 2.1.0 without pushing a release commit or publishing, run `gh workflow run bach-release.yml -f version=2.1.0 -f dry_run=true` on a branch containing the updated workflow.
 
 Draft releases include the npm tarballs as release assets. After publishing the draft on GitHub, run `gh workflow run bach-release.yml -f npm_release_tag=v2.1.0` to publish those packages without rebuilding or pushing a tag. Stable releases use the npm `latest` dist-tag by default. Pass `-f latest=false` for an older release to use `backport`. Prereleases use `next`.
 
