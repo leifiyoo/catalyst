@@ -28,7 +28,7 @@ pub struct Create {
     ram: Input,
     analytics: bool,
     field: usize,
-    busy: bool,
+    pub busy: bool,
     progress: Option<(String, f64)>,
     revision: u64,
     max_ram: u64,

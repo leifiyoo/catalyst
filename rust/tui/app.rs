@@ -107,6 +107,7 @@ fn changes_files(action: &str) -> bool {
             | "configureNgrokAuthtoken"
             | "removeNgrokAuthtoken"
             | "setNgrokEnabled"
+            | "installNgrok"
     )
 }
 
@@ -771,8 +772,7 @@ pub fn run(
     let mut drawn: Option<Instant> = None;
     'ui: while !exiting(&tui) {
         // Between events and results only fading messages and creation progress change.
-        if tui.view == View::Create || drawn.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-        {
+        if tui.create.busy || drawn.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             terminal.draw(|frame| tui.draw(frame))?;
             drawn = Some(Instant::now());
         }
