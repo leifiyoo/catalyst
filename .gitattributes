@@ -1,0 +1,13 @@
+# Scripts run on Linux and macOS, where a Windows line ending breaks them.
+*.sh text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.yml text eol=lf
+catalyst-plugin/gradlew text eol=lf
+*.bat text eol=crlf
+
+*.jar binary
+*.ico binary
+*.png binary
+*.otf binary
+*.ttf binary
