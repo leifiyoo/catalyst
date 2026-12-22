@@ -128,40 +128,35 @@ impl Desktop {
         if self.closing || self.close_check || (self.close_prompt && w.has_active_dialog(cx)) {
             return;
         }
-        if !self.ask_close {
-            self.finish_close(false, w, cx);
-            return;
-        }
         self.close_check = true;
         let app = self.service.clone();
-        let work = cx.background_spawn(async move { app.running_count() > 0 });
+        let work =
+            cx.background_spawn(async move { (app.running_count() > 0, app.lost_on_quit()) });
         cx.spawn_in(w, async move |this, cx| {
-            let running = work.await;
+            let (running, lost) = work.await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.close_check = false;
-                    this.finish_close(running && this.ask_close, w, cx);
+                    this.finish_close(running && this.ask_close, lost, w, cx);
                 });
             });
         })
         .detach();
     }
 
-    fn finish_close(&mut self, running: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let dirty = self.dirty(cx);
-        if !(dirty || running) {
+    fn finish_close(
+        &mut self,
+        running: bool,
+        lost: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(description) = close_warning(self.dirty(cx), running, lost) else {
             self.shutdown(w, cx);
             return;
-        }
+        };
         let this = cx.weak_entity();
         self.close_prompt = true;
-        let description = match (dirty, running) {
-            (true, true) => {
-                "Unsaved edits will be discarded. Running servers will save their worlds and stop."
-            }
-            (true, false) => "Unsaved server edits will be discarded.",
-            _ => "Running servers will save their worlds and stop. Public tunnels will close.",
-        };
         w.open_tray(cx, move |dialog, _, _| {
             let escape = this.clone();
             let cancel = this.clone();
@@ -172,7 +167,7 @@ impl Desktop {
                 .on_close(move |_, _, cx| {
                     let _ = escape.update(cx, |this, _| this.close_prompt = false);
                 })
-                .child(description)
+                .child(description.clone())
                 .footer(
                     row()
                         .gap_4()
@@ -272,6 +267,21 @@ impl Desktop {
     }
 }
 
+/// What closing costs right now, or nothing if it can go ahead without asking.
+fn close_warning(dirty: bool, running: bool, lost: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if dirty {
+        parts.push("Unsaved server edits will be discarded.".to_owned());
+    }
+    if let Some(lost) = lost {
+        parts.push(format!("The running {lost} will be cancelled."));
+    }
+    if running {
+        parts.push("Running servers will save their worlds and stop.".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 fn active(status: &str) -> bool {
     matches!(status, "Online" | "Starting" | "Stopping")
 }
@@ -303,7 +313,18 @@ fn closing_status(saving: &[&str], writes: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::closing_status;
+    use super::{close_warning, closing_status};
+
+    #[::core::prelude::v1::test]
+    fn closing_warns_about_everything_that_is_lost() {
+        assert_eq!(close_warning(false, false, None), None);
+        assert_eq!(
+            close_warning(true, true, Some("backup")).as_deref(),
+            Some(
+                "Unsaved server edits will be discarded. The running backup will be cancelled. Running servers will save their worlds and stop."
+            )
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn the_closing_screen_names_what_it_waits_for() {

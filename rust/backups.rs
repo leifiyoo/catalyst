@@ -2,6 +2,7 @@ mod archive;
 
 use std::{
     collections::HashMap,
+    io::{self, Read},
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -18,6 +19,7 @@ use archive::{BackupEntry, Kind};
 const RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 /// Used when the schedule is on but has no valid interval.
 pub const DEFAULT_BACKUP_HOURS: f64 = 24.0;
+const CLOSING: &str = "Catalyst is shutting down";
 
 /// Whether automatic backups can run every `hours`: from 6 minutes to a year.
 pub fn valid_backup_interval(hours: f64) -> bool {
@@ -59,6 +61,10 @@ impl Activity {
             Self::Backup(status) | Self::Restore(status) => Some(status),
             _ => None,
         }
+    }
+
+    fn stops_on_quit(&self) -> bool {
+        matches!(self, Self::Backup(_) | Self::Restore(_) | Self::Exporting)
     }
 }
 
@@ -114,26 +120,64 @@ impl Drop for Operation<'_> {
             .unwrap()
             .servers
             .remove(self.id);
-        if matches!(ended, Some(Activity::Backup(_) | Activity::Restore(_))) {
+        if ended.is_some_and(|activity| activity.stops_on_quit()) {
             self.backups.changed.notify_all();
         }
     }
 }
 
 impl Backups {
-    pub fn shutdown(&self) {
+    /// Refuses new backups, restores and exports and cancels the running ones: an archive of a
+    /// large world takes minutes, and nobody wants to wait that long to quit. A restore that
+    /// already replaces the server's files can't be cancelled any more.
+    pub fn close(&self) {
         let mut activities = self.activities.lock().unwrap();
         activities.closing = true;
+        for status in activities.servers.values_mut() {
+            if let Some(Some(status)) = status.status_slot() {
+                status.cancelled = true;
+            }
+        }
+    }
+
+    /// Waits until everything that [`Self::close`] cancelled has cleaned up.
+    pub fn wait_until_idle(&self) {
         drop(
             self.changed
-                .wait_while(activities, |active| {
-                    active
-                        .servers
-                        .values()
-                        .any(|activity| matches!(activity, Activity::Restore(_)))
+                .wait_while(self.activities.lock().unwrap(), |active| {
+                    active.servers.values().any(Activity::stops_on_quit)
                 })
                 .unwrap(),
         );
+    }
+
+    /// What someone asked for and quitting would cancel. Automatic backups are left out,
+    /// because they run again after the next start.
+    pub fn lost_on_quit(&self) -> Option<&'static str> {
+        let activities = self.activities.lock().unwrap();
+        activities
+            .servers
+            .values()
+            .find_map(|activity| match activity {
+                Activity::Backup(Some(status)) if status.notify => Some("backup"),
+                Activity::Restore(_) => Some("restore"),
+                Activity::Exporting => Some("export"),
+                _ => None,
+            })
+    }
+
+    /// A reader that fails as soon as Catalyst closes, for copies without a progress display.
+    pub fn until_closing<'a>(&'a self, source: impl Read + 'a) -> impl Read + 'a {
+        struct UntilClosing<'a, R>(&'a Backups, R);
+        impl<R: Read> Read for UntilClosing<'_, R> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.0.activities.lock().unwrap().closing {
+                    return Err(io::Error::other(CLOSING));
+                }
+                self.1.read(buffer)
+            }
+        }
+        UntilClosing(self, source)
     }
 
     pub fn begin_start<'a>(&'a self, id: &'a str) -> Result<Operation<'a>> {
@@ -168,10 +212,7 @@ impl Backups {
         activity: Activity,
         mut activities: MutexGuard<'_, Activities>,
     ) -> Result<Operation<'a>> {
-        ensure!(
-            !activities.closing || !matches!(activity, Activity::Restore(_)),
-            "Catalyst is shutting down"
-        );
+        ensure!(!activities.closing || !activity.stops_on_quit(), CLOSING);
         if let Some(active) = activities.servers.get(id) {
             bail!(match active {
                 Activity::Starting => "The server is starting",
@@ -256,11 +297,12 @@ fn backup(
 ) -> Result<Value> {
     {
         let mut activities = app.backups.activities.lock().unwrap();
+        let cancelled = activities.closing;
         *activities.slot(id)? = Some(Status {
             percent: 0,
             stage: "calculating",
             files: None,
-            cancelled: false,
+            cancelled,
             notify,
         });
         if notify {
@@ -372,7 +414,7 @@ fn restore(app: &Arc<App>, id: &str, filename: &str) -> Result<Value> {
     );
     let root = app.server_path(id)?.canonicalize()?;
     let archive_path = archive::existing_archive(&root, filename, "Backup file not found")?;
-    let staged = archive::stage_restore(&root, &archive_path)?;
+    let staged = archive::stage_restore(&root, &archive_path, &app.backups)?;
     let name = format!("Before restore {}", Utc::now().format("%Y-%m-%d %H:%M"));
     backup(app, id, &root, Some(&name), Kind::Manual, false).map_err(|error| {
         if error.is::<Cancelled>() {
@@ -539,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_waits_for_a_restore_and_refuses_new_restores() -> Result<()> {
+    fn shutdown_waits_for_backups_and_restores_and_refuses_new_ones() -> Result<()> {
         use std::{
             fs,
             sync::mpsc,
@@ -549,6 +591,7 @@ mod tests {
 
         let temp = tempfile::tempdir()?;
         let app = App::new(temp.path())?;
+        let backup = app.backups.begin("two", Activity::Backup(None))?;
         let operation = app.backups.begin("one", Activity::Restore(None))?;
         let live = temp.path().join("live.dat");
         let previous = temp.path().join("previous.dat");
@@ -567,15 +610,55 @@ mod tests {
         }
         let refused = app.call("restoreBackup", &json!(["another", "backup.zip"]))?;
         assert_eq!(refused["error"], "Catalyst is shutting down");
+        assert!(
+            app.backups
+                .begin("another", Activity::Backup(None))
+                .is_err()
+        );
         assert!(matches!(
             finished.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
         fs::rename(previous, &live)?;
         drop(operation);
+        assert!(
+            finished.recv_timeout(Duration::from_millis(100)).is_err(),
+            "shutdown did not wait for the backup"
+        );
+        drop(backup);
         finished.recv_timeout(Duration::from_secs(5))?;
         shutdown.join().unwrap();
         assert_eq!(fs::read(live)?, b"before");
+        Ok(())
+    }
+
+    #[test]
+    fn quitting_cancels_backups_and_stops_copies() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let status = |notify| {
+            Activity::Backup(Some(Status {
+                percent: 5,
+                stage: "archiving",
+                files: None,
+                cancelled: false,
+                notify,
+            }))
+        };
+        let automatic = app.backups.begin("one", status(false))?;
+        assert_eq!(app.lost_on_quit(), None);
+        let manual = app.backups.begin("two", status(true))?;
+        assert_eq!(app.lost_on_quit(), Some("backup"));
+        let mut copied = app.backups.until_closing(&b"world"[..]);
+        assert_eq!(copied.read(&mut [0; 2])?, 2);
+
+        app.backups.close();
+        assert!(app.backups.check_cancelled("one").is_err());
+        assert!(app.backups.check_cancelled("two").is_err());
+        assert!(copied.read(&mut [0; 2]).is_err());
+        assert!(app.backups.begin_export("three").is_err());
+        drop((automatic, manual));
+        app.backups.wait_until_idle();
         Ok(())
     }
 

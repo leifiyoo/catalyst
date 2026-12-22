@@ -522,10 +522,14 @@ impl Tui {
         }
         let running = self.running();
         let dirty = self.server.as_ref().is_some_and(|s| s.files.dirty());
-        if dirty || running > 0 {
+        let lost = self.app.lost_on_quit();
+        if dirty || running > 0 || lost.is_some() {
             let mut messages = Vec::new();
             if dirty {
                 messages.push("Quitting discards unsaved file edits.".to_owned());
+            }
+            if let Some(lost) = lost {
+                messages.push(format!("Quitting cancels the running {lost}."));
             }
             if running > 0 {
                 messages.push(format!(

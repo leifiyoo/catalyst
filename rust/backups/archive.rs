@@ -13,6 +13,7 @@ use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+use super::Backups;
 use crate::{
     store::{copy_buffered, precompressed},
     util,
@@ -459,7 +460,7 @@ fn restore_relative(name: &str) -> Result<PathBuf> {
     Ok(archive_components(name)?.collect())
 }
 
-pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
+pub(super) fn stage_restore(root: &Path, path: &Path, backups: &Backups) -> Result<TempDir> {
     let parent = root.parent().context("Cannot restore a filesystem root")?;
     let mut archive = ZipArchive::new(File::open(path)?)?;
     if !archive.is_empty() {
@@ -500,7 +501,8 @@ pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
                 .create_new(true)
                 .open(&output)?;
             let size = entry.size();
-            let copied = copy_buffered(entry.by_ref().take(size), &mut file)?;
+            let copied =
+                copy_buffered(backups.until_closing(entry.by_ref().take(size)), &mut file)?;
             ensure!(
                 copied == size && entry.read(&mut [0])? == 0,
                 "The size of {} does not match the backup archive.",
@@ -644,7 +646,7 @@ mod tests {
                 .iter()
                 .any(|entry| entry.filename == filename && entry.name == "My world")
         );
-        let staging = stage_restore(&root, &path)?;
+        let staging = stage_restore(&root, &path, &Backups::default())?;
         fs::write(root.join("server.properties"), b"level-name=changed")?;
         fs::write(root.join("obsolete.txt"), b"remove on restore")?;
         restore(staging, &root)?;
@@ -680,7 +682,7 @@ mod tests {
             |_, _, _| Ok(()),
         )?;
         fs::write(root.join("server.properties"), b"later")?;
-        restore(stage_restore(&root, &path)?, &root)?;
+        restore(stage_restore(&root, &path, &Backups::default())?, &root)?;
         assert!(!root.join("server.properties").exists());
         assert_eq!(list(&root)?.len(), 1);
         Ok(())
@@ -753,7 +755,7 @@ mod tests {
         archive.write_all(b"old world bytes")?;
         drop(archive.finish()?);
 
-        restore(stage_restore(&root, &path)?, &root)?;
+        restore(stage_restore(&root, &path, &Backups::default())?, &root)?;
         assert_eq!(fs::read(root.join("world/level.dat"))?, b"old world bytes");
         let entry = list(&root)?.pop().unwrap();
         assert!(matches!(entry.kind, Kind::Auto));
@@ -846,7 +848,7 @@ mod tests {
             .unwrap();
         bytes[central + 24..central + 28].copy_from_slice(&2u32.to_le_bytes());
         fs::write(&path, bytes)?;
-        assert!(stage_restore(&root, &path).is_err());
+        assert!(stage_restore(&root, &path, &Backups::default()).is_err());
         assert_eq!(fs::read(root.join("level.dat"))?, b"live world");
         assert_eq!(fs::read_dir(temp.path())?.count(), 2);
         Ok(())
@@ -913,7 +915,7 @@ mod tests {
         );
         drop(archive);
         fs::write(root.join("server.jar"), b"broken")?;
-        restore(stage_restore(&root, &path)?, &root)?;
+        restore(stage_restore(&root, &path, &Backups::default())?, &root)?;
         assert_eq!(fs::read(root.join("server.jar"))?, contents);
         Ok(())
     }

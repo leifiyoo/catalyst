@@ -154,9 +154,15 @@ impl App {
     }
 
     pub fn shutdown(self: &Arc<Self>) {
-        self.backups.shutdown();
+        self.backups.close();
         ngrok::shutdown(self);
         runtime::shutdown(self);
+        self.backups.wait_until_idle();
+    }
+
+    /// The backup, restore or export that quitting would cancel, if someone started one.
+    pub fn lost_on_quit(&self) -> Option<&'static str> {
+        self.backups.lost_on_quit()
     }
 
     /// Hands a manually queued update to Bach after the desktop has shut down.
