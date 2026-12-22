@@ -624,6 +624,10 @@ impl Tui {
         let handled = match self.view {
             View::Create => true,
             View::Server => self.server_scroll(up),
+            View::Assistant => {
+                self.chat.scroll_by(up, 3);
+                true
+            }
             _ => false,
         };
         if !handled {
@@ -732,7 +736,7 @@ impl Tui {
             View::Home => "↑↓ select · Enter open · n new · i import · s start · x stop · a ask AI · p preferences · ? help · q quit",
             View::Create => "↑↓ field · ←→ change · Enter select/create · Esc cancel",
             View::Server => return self.server_hints(),
-            View::Assistant => "Enter send · ↑↓ actions · Ctrl-A apply action · Esc back",
+            View::Assistant => "Enter send · PgUp/PgDn scroll · ↑↓ actions · Ctrl-A apply action · Esc back",
             View::Prefs => "↑↓ select · Enter change · Esc back",
         }
         .to_owned()

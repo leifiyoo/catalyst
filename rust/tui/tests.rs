@@ -611,6 +611,35 @@ fn preferences_do_not_toggle_before_they_are_loaded() {
 }
 
 #[test]
+fn the_assistant_chat_scrolls_and_leaves_errors_out_of_its_history() {
+    let (_dir, mut tui) = tui();
+    tui.view = View::Assistant;
+    let ask = |tui: &mut Tui, text: &str, answer: Result<Value, &str>| {
+        tui.paste(text);
+        key(tui, KeyCode::Enter);
+        complete(tui, "sendAiAssistantMessage", answer)
+    };
+    ask(&mut tui, "first question", Err("No connection"));
+    assert!(screen(&mut tui, 80, 24).contains("No connection"));
+    let args = ask(
+        &mut tui,
+        "second",
+        Ok(json!({"reply": "line\n".repeat(60)})),
+    );
+    let sent = args[0]["messages"].to_string();
+    assert!(sent.contains("first question") && !sent.contains("No connection"));
+    assert!(!screen(&mut tui, 80, 24).contains("first question"));
+    for _ in 0..20 {
+        key(&mut tui, KeyCode::PageUp);
+    }
+    assert!(screen(&mut tui, 80, 24).contains("first question"));
+    for _ in 0..7 {
+        key(&mut tui, KeyCode::PageDown);
+    }
+    assert!(!screen(&mut tui, 80, 24).contains("first question"));
+}
+
+#[test]
 fn a_late_answer_does_not_replace_a_newer_one() {
     let (_dir, mut tui) = tui();
     tab(&mut tui, Tab::Files);
