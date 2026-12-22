@@ -581,6 +581,36 @@ fn a_version_picker_waits_for_the_open_dialog() {
 }
 
 #[test]
+fn preferences_do_not_toggle_before_they_are_loaded() {
+    let (_dir, mut tui) = tui();
+    tui.view = View::Prefs;
+    tui.prefs_enter();
+    key(&mut tui, KeyCode::Enter);
+    assert_eq!(pending(&tui), 3);
+    complete(&mut tui, "isNgrokEnabled", Ok(json!(true)));
+    complete(&mut tui, "getNgrokAuthtokenCensored", Ok(Value::Null));
+    let settings = |on: bool| json!({"enabled": on, "provider": "openai"});
+    complete(&mut tui, "getAiAssistantSettings", Ok(settings(false)));
+    key(&mut tui, KeyCode::Enter);
+    let args = complete(&mut tui, "setNgrokEnabled", Ok(json!({})));
+    assert_eq!(args, json!([false]));
+    tui.test_jobs.as_mut().unwrap().clear();
+
+    tui.prefs_enter();
+    let late = tui.test_jobs.as_mut().unwrap().pop_back().unwrap();
+    tui.test_jobs.as_mut().unwrap().clear();
+    for _ in 0..3 {
+        key(&mut tui, KeyCode::Down);
+    }
+    key(&mut tui, KeyCode::Enter);
+    complete(&mut tui, "updateAiAssistantSettings", Ok(settings(true)));
+    (late.2)(&mut tui, Ok(settings(false)));
+    key(&mut tui, KeyCode::Enter);
+    let args = complete(&mut tui, "updateAiAssistantSettings", Ok(settings(false)));
+    assert_eq!(args[0]["enabled"], false);
+}
+
+#[test]
 fn a_late_answer_does_not_replace_a_newer_one() {
     let (_dir, mut tui) = tui();
     tab(&mut tui, Tab::Files);

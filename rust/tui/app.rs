@@ -351,6 +351,11 @@ impl Tui {
         });
     }
 
+    /// Ignores the answer of a running read that a change has made outdated.
+    pub fn forget_load(&mut self, action: &'static str) {
+        self.loads.retain(|(_, load), _| *load != action);
+    }
+
     /// Whether a read is still running. Polling waits for it instead of piling up more.
     pub fn loading(&self, id: &str, action: &'static str) -> bool {
         self.loads.contains_key(&(id.to_owned(), action))
