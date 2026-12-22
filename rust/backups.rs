@@ -47,13 +47,43 @@ impl Activity {
         }
     }
 
-    fn status_slot(&mut self) -> &mut Option<Status> {
+    fn status_slot(&mut self) -> Option<&mut Option<Status>> {
         match self {
-            Self::Backup(status) | Self::Restore(status) => status,
-            _ => unreachable!("backup requires a backup or restore guard"),
+            Self::Backup(status) | Self::Restore(status) => Some(status),
+            _ => None,
         }
     }
 }
+
+impl Activities {
+    fn slot(&mut self, id: &str) -> Result<&mut Option<Status>> {
+        self.servers
+            .get_mut(id)
+            .and_then(Activity::status_slot)
+            .context("The backup is no longer running")
+    }
+
+    /// The running backup of a server, unless someone cancelled it.
+    fn running(&mut self, id: &str) -> Result<&mut Status> {
+        let status = self
+            .slot(id)?
+            .as_mut()
+            .context("The backup is no longer running")?;
+        ensure!(!status.cancelled, Cancelled);
+        Ok(status)
+    }
+}
+
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Backup cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 struct Status {
     percent: i32,
@@ -149,12 +179,7 @@ impl Backups {
     }
 
     fn check_cancelled(&self, id: &str) -> Result<()> {
-        let activities = self.activities.lock().unwrap();
-        ensure!(
-            !activities.servers[id].status().unwrap().cancelled,
-            "Backup cancelled"
-        );
-        Ok(())
+        self.activities.lock().unwrap().running(id).map(|_| ())
     }
 }
 
@@ -166,14 +191,7 @@ fn backup_progress(
     files: Option<(usize, usize)>,
 ) -> Result<()> {
     let mut activities = app.backups.activities.lock().unwrap();
-    let status = activities
-        .servers
-        .get_mut(id)
-        .unwrap()
-        .status_slot()
-        .as_mut()
-        .unwrap();
-    ensure!(!status.cancelled, "Backup cancelled");
+    let status = activities.running(id)?;
     status.percent = percent;
     status.stage = stage;
     status.files = files;
@@ -190,12 +208,7 @@ fn backup_progress(
 
 fn cancel_backup(app: &App, id: &str) -> bool {
     let mut activities = app.backups.activities.lock().unwrap();
-    let Some(activity @ (Activity::Backup(_) | Activity::Restore(_))) =
-        activities.servers.get_mut(id)
-    else {
-        return false;
-    };
-    let Some(status) = activity.status_slot().as_mut() else {
+    let Ok(Some(status)) = activities.slot(id) else {
         return false;
     };
     if !status.cancelled && status.notify {
@@ -236,7 +249,7 @@ fn backup(
 ) -> Result<Value> {
     {
         let mut activities = app.backups.activities.lock().unwrap();
-        *activities.servers.get_mut(id).unwrap().status_slot() = Some(Status {
+        *activities.slot(id)? = Some(Status {
             percent: 0,
             stage: "calculating",
             files: None,
@@ -296,15 +309,10 @@ fn backup(
     // Serialize the final rename against cancellation so a cancelled archive is never published.
     let mut activities = app.backups.activities.lock().unwrap();
     let status = activities
-        .servers
-        .get_mut(id)
-        .unwrap()
-        .status_slot()
+        .slot(id)?
         .take()
-        .unwrap();
-    if status.cancelled {
-        return Err(anyhow::anyhow!("Backup cancelled"));
-    }
+        .context("The backup is no longer running")?;
+    ensure!(!status.cancelled, Cancelled);
     let result: Result<Value> = staged.and_then(|(temporary, entry)| {
         temporary.persist_noclobber(&entry.path)?;
         Ok(serde_json::to_value(entry)?)
@@ -359,8 +367,13 @@ fn restore(app: &Arc<App>, id: &str, filename: &str) -> Result<Value> {
     let archive_path = archive::existing_archive(&root, filename, "Backup file not found")?;
     let staged = archive::stage_restore(&root, &archive_path)?;
     let name = format!("Before restore {}", Utc::now().format("%Y-%m-%d %H:%M"));
-    backup(app, id, &root, Some(&name), Kind::Manual, false)
-        .context("Could not create the pre-restore safety backup")?;
+    backup(app, id, &root, Some(&name), Kind::Manual, false).map_err(|error| {
+        if error.is::<Cancelled>() {
+            anyhow::anyhow!("Restore cancelled")
+        } else {
+            error.context("Could not create the pre-restore safety backup")
+        }
+    })?;
     // Saves from the editor or the settings must not land between the old and the new files.
     let editing = app.file_edits.lock().unwrap();
     let registry = app.store.lock().unwrap();
@@ -548,6 +561,35 @@ mod tests {
         finished.recv_timeout(Duration::from_secs(5))?;
         shutdown.join().unwrap();
         assert_eq!(fs::read(live)?, b"before");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_restore_says_so_and_changes_nothing() -> Result<()> {
+        use std::{fs, thread};
+
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": root, "framework": "Vanilla", "version": "1.21"}))?;
+        assert!(backup(&app, "test", &root, None, Kind::Manual, false).is_err());
+        for index in 0..300 {
+            fs::write(root.join(format!("{index}.dat")), b"old")?;
+        }
+        let entry = manual(&app, "test", None)?;
+        fs::write(root.join("0.dat"), b"new")?;
+        let error = thread::scope(|scope| {
+            let restoring = scope
+                .spawn(|| restore(&app, "test", entry["backup"]["filename"].as_str().unwrap()));
+            while !cancel_backup(&app, "test") && !restoring.is_finished() {
+                thread::yield_now();
+            }
+            restoring.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.to_string(), "Restore cancelled");
+        assert_eq!(fs::read(root.join("0.dat"))?, b"new");
+        assert_eq!(archive::list(&root)?.len(), 1);
         Ok(())
     }
 
