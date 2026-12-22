@@ -522,6 +522,31 @@ fn declining_to_quit_brings_the_open_dialog_back() {
 }
 
 #[test]
+fn deleting_nothing_leaves_a_file_unchanged() {
+    let (_dir, mut tui) = tui();
+    open_editor(&mut tui, "text");
+    key(&mut tui, KeyCode::Backspace);
+    key(&mut tui, KeyCode::End);
+    key(&mut tui, KeyCode::Delete);
+    assert!(!tui.server.as_ref().unwrap().files.dirty());
+    key(&mut tui, KeyCode::Backspace);
+    assert!(tui.server.as_ref().unwrap().files.dirty());
+}
+
+#[test]
+fn a_file_that_never_opens_can_be_left() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    complete(&mut tui, "listServerFiles", Ok(json!([{"name": "x"}])));
+    key(&mut tui, KeyCode::Enter);
+    key(&mut tui, KeyCode::Char('d'));
+    assert!(tui.modal.is_none());
+    key(&mut tui, KeyCode::Esc);
+    assert!(tui.view == View::Home);
+}
+
+#[test]
 fn a_late_answer_does_not_replace_a_newer_one() {
     let (_dir, mut tui) = tui();
     tab(&mut tui, Tab::Files);
