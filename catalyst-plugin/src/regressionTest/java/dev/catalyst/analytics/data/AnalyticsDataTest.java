@@ -3,6 +3,7 @@ package dev.catalyst.analytics.data;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.catalyst.analytics.CatalystAnalyticsPlugin;
+import dev.catalyst.analytics.GeoLocationService;
 import dev.catalyst.analytics.collector.TpsCollectorTest;
 import dev.catalyst.analytics.listener.ClientBrandListener;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -28,6 +29,7 @@ public class AnalyticsDataTest {
         trackingPrecedence(config);
         TpsCollectorTest.run();
         intervalsAndBrands();
+        rateLimit();
         historyShrinksDuringSnapshot();
 
         Path root = Files.createTempDirectory("catalyst-analytics-");
@@ -265,6 +267,15 @@ public class AnalyticsDataTest {
         data.addTpsSample(19);
         data.saveAll();
         expect(Files.readString(history).contains("19.0"), "A new sample should be written.");
+    }
+
+    private static void rateLimit() {
+        var limiter = new GeoLocationService.RateLimiter();
+        long minute = 60_000_000_000L;
+        expect(limiter.allow(-5, 2) && limiter.allow(0, 2) && !limiter.allow(1, 2),
+                "Only the allowed number of lookups should run per minute.");
+        expect(!limiter.allow(minute - 6, 2) && limiter.allow(minute, 2), "The next minute should allow lookups again.");
+        expect(!new GeoLocationService.RateLimiter().allow(0, 0), "A limit of zero should allow nothing.");
     }
 
     private static void intervalsAndBrands() {

@@ -321,6 +321,7 @@ public class DataManager {
 
     public void cacheGeo(String ip, GeoData data) {
         geoCache.put(ip, data);
+        dirty.set(true);
     }
 
     public GeoData getCachedGeo(String ip) {
