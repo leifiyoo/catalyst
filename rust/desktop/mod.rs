@@ -86,7 +86,13 @@ struct Server {
     analytics: Option<Entity<Analytics>>,
 }
 impl Server {
-    fn new(service: &Arc<Services>, record: &Value, w: &mut Window, cx: &mut App) -> Self {
+    fn new(
+        service: &Arc<Services>,
+        record: &Value,
+        w: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Self {
+        let desktop = cx.weak_entity();
         let overview = cx.new(|cx| Overview::new(service.clone(), record, w, cx));
         let files = cx.new(|cx| Files::new(service.clone(), record, w, cx));
         let properties = cx.new(|cx| Properties::new(service.clone(), record, w, cx));
@@ -97,6 +103,12 @@ impl Server {
             admin.on_restore(move |_, cx| {
                 let _ = f.update(cx, |files, cx| files.invalidate(cx));
                 let _ = p.update(cx, |props, cx| props.invalidate(cx));
+                // The backup brought its own plugins and mods, so Content has to load again.
+                let _ = desktop.update(cx, |desktop, _| {
+                    if let Some(server) = &mut desktop.server {
+                        server.catalog = None;
+                    }
+                });
             })
         });
         Self {
@@ -119,10 +131,13 @@ impl Server {
         self.files.read(cx).mutating()
             || self.properties.read(cx).mutating()
             || self.admin.read(cx).mutating()
+            || service::installing(cx)
     }
     fn guards(&self, cx: &mut App) {
         let dirty = self.files.read(cx).dirty(cx) || self.properties.read(cx).dirty(cx);
-        let mutating = self.files.read(cx).mutating() || self.properties.read(cx).mutating();
+        let mutating = self.files.read(cx).mutating()
+            || self.properties.read(cx).mutating()
+            || service::installing(cx);
         self.admin.update(cx, |admin, cx| {
             if admin.set_file_guards(dirty, mutating) {
                 cx.notify();
@@ -149,7 +164,9 @@ struct Desktop {
     hide_addresses: bool,
     ask_close: bool,
     closing: bool,
+    close_check: bool,
     close_prompt: bool,
+    session_hold: Option<&'static str>,
     closing_error: Option<String>,
     persisted: (String, bool, bool),
     persist_in_flight: bool,
@@ -157,9 +174,6 @@ struct Desktop {
     properties_rev: u64,
     status_rev: u64,
     next_backup: Instant,
-    dashboard_stats: std::collections::HashMap<String, Value>,
-    last_dashboard_stats: Option<Instant>,
-    dashboard_work: Option<Task<()>>,
     _watches: Vec<Subscription>,
     _heartbeat: Task<()>,
 }
@@ -237,6 +251,7 @@ impl Desktop {
             let _ = weak.update(cx, |this, cx| this.close(w, cx));
             false
         });
+        window::guard_session(w);
         let timer = cx.background_executor().clone();
         let heartbeat = cx.spawn_in(w, async move |view, cx| {
             loop {
@@ -264,7 +279,9 @@ impl Desktop {
             hide_addresses,
             ask_close: true,
             closing: false,
+            close_check: false,
             close_prompt: false,
+            session_hold: None,
             closing_error: None,
             persisted: (mode.into(), top, hide_addresses),
             persist_in_flight: false,
@@ -272,9 +289,6 @@ impl Desktop {
             properties_rev: 0,
             status_rev: 0,
             next_backup: Instant::now() + Duration::from_secs(900),
-            dashboard_stats: Default::default(),
-            last_dashboard_stats: None,
-            dashboard_work: None,
             _watches: watches,
             _heartbeat: heartbeat,
         }

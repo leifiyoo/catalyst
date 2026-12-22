@@ -291,8 +291,7 @@ impl Tui {
                 if let Some(s) = &mut self.server {
                     s.content.leave();
                 }
-                self.chat.server = Some(self.sid());
-                self.assistant_enter();
+                self.assistant_enter(Some(self.sid()));
                 self.view = View::Assistant;
             }
             KeyCode::Char(ch) if !typing && ch.is_ascii_digit() && ch != '0' => {
@@ -509,10 +508,13 @@ impl Tui {
                         ui::text(&record, "name")
                     ),
                     move |t| {
-                        t.run("deleteServer", json!([id]), |t, r| {
-                            if t.report(r, "Deleted") {
+                        t.run("deleteServer", json!([id.clone()]), move |t, r| {
+                            // Another server may be open by now, with unsaved edits.
+                            if t.report(r, "Deleted") && t.sid() == id {
                                 t.server = None;
-                                t.view = View::Home;
+                                if t.view == View::Server {
+                                    t.view = View::Home;
+                                }
                             }
                             t.refresh();
                         });

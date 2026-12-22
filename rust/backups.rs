@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,11 +14,15 @@ use serde_json::{Value, json};
 use crate::{App, runtime, util};
 use archive::{BackupEntry, Kind};
 
+/// Pause after a failed automatic backup, so a lasting problem doesn't archive the world nonstop.
+const RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Default)]
 pub struct Backups {
     activities: Mutex<Activities>,
     changed: Condvar,
-    scheduler: Mutex<()>,
+    /// Held during a scheduler run; holds the time of each server's last failure.
+    scheduler: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Default)]
@@ -251,7 +256,7 @@ fn backup(
         std::fs::create_dir_all(&directory)?;
         let (filename, name) = archive::backup_name(name, kind, &util::now());
         let path = directory.join(&filename);
-        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        let mut temporary = archive::temporary_archive(&directory)?;
         app.backups.check_cancelled(id)?;
         let live = app.runtime.is_running(id);
         let written = (|| {
@@ -273,10 +278,17 @@ fn backup(
             Ok(())
         };
         if let Err(error) = &resumed {
-            eprintln!("[BACKUP] Could not finalize live backup for {id}: {error:#}");
+            runtime::log(
+                app,
+                id,
+                &format!("Could not finalize the live backup: {error:#}"),
+                "stderr",
+            );
         }
         written?;
         resumed?;
+        // A restore relies on this file, so it must survive a power loss once it is listed.
+        temporary.as_file().sync_all()?;
         let entry = BackupEntry::new(name, filename, path, temporary.as_file(), kind)?;
         Ok((temporary, entry))
     })();
@@ -349,7 +361,12 @@ fn restore(app: &Arc<App>, id: &str, filename: &str) -> Result<Value> {
     let name = format!("Before restore {}", Utc::now().format("%Y-%m-%d %H:%M"));
     backup(app, id, &root, Some(&name), Kind::Manual, false)
         .context("Could not create the pre-restore safety backup")?;
-    archive::restore(staged, &root)?;
+    // Saves from the editor or the settings must not land between the old and the new files.
+    let editing = app.file_edits.lock().unwrap();
+    let registry = app.store.lock().unwrap();
+    let previous = archive::restore(staged, &root)?;
+    drop((editing, registry));
+    drop(previous);
     Ok(json!({"success": true}))
 }
 
@@ -399,25 +416,36 @@ fn is_due(server: &Value, now: DateTime<Utc>) -> bool {
         }
         None => DateTime::UNIX_EPOCH,
     };
-    now.signed_duration_since(last).num_milliseconds() as f64 > hours * 3_600_000.0
+    // A date in the future comes from a wrong clock and would hold back every backup until then.
+    last > now || now.signed_duration_since(last).num_milliseconds() as f64 > hours * 3_600_000.0
 }
 
 pub fn tick(app: &Arc<App>) {
-    let Ok(_running) = app.backups.scheduler.try_lock() else {
+    let Ok(mut failures) = app.backups.scheduler.try_lock() else {
         return;
     };
     let servers = match app.servers() {
         Ok(servers) => servers,
         Err(error) => {
-            eprintln!("[AUTO_BACKUP] Could not list servers: {error:#}");
+            util::warn(&format!("[AUTO_BACKUP] Could not list servers: {error:#}"));
             return;
         }
     };
     for server in servers {
+        // Closing Catalyst must not wait for the backups of all remaining servers.
+        if app.backups.activities.lock().unwrap().closing {
+            break;
+        }
         let Some(id) = server["id"].as_str() else {
             continue;
         };
         if !is_due(&server, Utc::now()) {
+            continue;
+        }
+        if failures
+            .get(id)
+            .is_some_and(|failed| failed.elapsed() < RETRY_DELAY)
+        {
             continue;
         }
         let Ok(_operation) = app.backups.begin(id, Activity::Backup(None)) else {
@@ -431,8 +459,16 @@ pub fn tick(app: &Arc<App>) {
             }
             Ok(())
         })();
+        failures.remove(id);
         if let Err(error) = result {
-            eprintln!("[AUTO_BACKUP] Backup failed for {id}: {error:#}");
+            failures.insert(id.to_owned(), Instant::now());
+            // The server's console is the one place where people see it.
+            runtime::log(
+                app,
+                id,
+                &format!("Automatic backup failed: {error:#}"),
+                "stderr",
+            );
         }
     }
 }
@@ -452,6 +488,8 @@ mod tests {
         assert!(!is_due(&server, now));
         server["backupConfig"]["lastBackupAt"] = json!("2026-04-04T05:59:59.999Z");
         assert!(is_due(&server, now));
+        server["backupConfig"]["lastBackupAt"] = json!("2031-01-01T00:00:00Z");
+        assert!(is_due(&server, now), "a wrong clock stopped the schedule");
         server["backupConfig"]["lastBackupAt"] = json!("not a date");
         assert!(!is_due(&server, now));
         server["backupConfig"]["lastBackupAt"] = Value::Null;
@@ -586,6 +624,31 @@ mod tests {
         assert_eq!(archive::list(&root)?.len(), 1);
         assert_eq!(fs::read(root.join("level.dat"))?, b"current world");
         assert_eq!(fs::read(blocked.join("secret.dat"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_automatic_backup_waits_before_the_next_attempt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let root = temp.path().join("server");
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": root, "framework": "Vanilla", "version": "1.21", "backupConfig": {"enabled": true, "intervalHours": 1}}))?;
+        tick(&app);
+        std::fs::create_dir(&root)?;
+        tick(&app);
+        assert!(archive::list(&root)?.is_empty());
+        let logs = app.call("getServerLogs", &json!(["test"]))?;
+        assert!(
+            logs[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Automatic backup failed")
+        );
+        app.backups.scheduler.lock().unwrap().clear();
+        tick(&app);
+        assert_eq!(archive::list(&root)?.len(), 1);
+        tick(&app);
+        assert_eq!(archive::list(&root)?.len(), 1);
         Ok(())
     }
 }

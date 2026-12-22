@@ -100,7 +100,12 @@ impl Tui {
         match ROWS[self.prefs.selected] {
             Row::NgrokEnabled => {
                 let enabled = !self.prefs.ngrok_enabled;
-                self.run("setNgrokEnabled", json!([enabled]), |t, _| t.prefs_enter());
+                self.run("setNgrokEnabled", json!([enabled]), |t, r| {
+                    if let Err(error) = r {
+                        t.fail(error);
+                    }
+                    t.prefs_enter();
+                });
             }
             Row::NgrokToken => {
                 self.modal = Some(Modal::secret(
@@ -184,7 +189,7 @@ impl Tui {
                         Ok(_) => "No Java found. Catalyst downloads the right version when a server is created or started.".into(),
                         Err(error) => error,
                     };
-                    t.modal = Some(Modal::text("Java installations", body));
+                    t.show(Modal::text("Java installations", body));
                 });
             }
             Row::Updates => {
@@ -202,7 +207,7 @@ impl Tui {
                         } else {
                             format!("Catalyst {} is up to date.", ui::text(&v, "currentVersion"))
                         };
-                        t.modal = Some(Modal::text("Updates", body));
+                        t.show(Modal::text("Updates", body));
                     }
                     Err(error) => t.fail(error),
                 });

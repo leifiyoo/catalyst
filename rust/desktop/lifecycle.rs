@@ -7,9 +7,6 @@ impl Desktop {
     }
 
     pub(super) fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.closing {
-            return;
-        }
         let a = service::activity(cx);
         let registry = a.registry;
         let properties = a.properties;
@@ -21,6 +18,20 @@ impl Desktop {
             self.status_rev = status;
             self.reload(cx);
         }
+        if self.closing {
+            // The closing screen lists what is still being saved.
+            cx.notify();
+            return;
+        }
+        self.hold_session(w, cx);
+        if window::session_ending() {
+            if self.dirty(cx) {
+                self.close(w, cx);
+            } else {
+                self.shutdown(w, cx);
+                return;
+            }
+        }
         if let Some(server) = &self.server {
             if properties != self.properties_rev {
                 self.properties_rev = properties;
@@ -31,45 +42,6 @@ impl Desktop {
             }
             if server.tab == Tab::Settings {
                 server.guards(cx);
-            }
-        }
-        if self.page == Page::Dashboard
-            && self
-                .last_dashboard_stats
-                .is_none_or(|last| last.elapsed() > Duration::from_secs(3))
-        {
-            self.last_dashboard_stats = Some(Instant::now());
-            let ids: Vec<_> = self
-                .registry
-                .read(cx)
-                .records
-                .iter()
-                .filter(|r| text(r, "status") == "Online")
-                .map(|r| text(r, "id").to_owned())
-                .collect();
-            if ids.is_empty() {
-                if !self.dashboard_stats.is_empty() {
-                    self.dashboard_stats.clear();
-                    cx.notify();
-                }
-            } else {
-                let app = self.service.clone();
-                let work = cx.background_spawn(async move {
-                    ids.into_iter()
-                        .filter_map(|id| {
-                            app.call("getServerStats", &json!([id]))
-                                .ok()
-                                .map(|stats| (id, stats))
-                        })
-                        .collect()
-                });
-                self.dashboard_work = Some(cx.spawn(async move |this, cx| {
-                    let stats = work.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.dashboard_stats = stats;
-                        cx.notify();
-                    });
-                }));
             }
         }
         if self.next_backup <= Instant::now() {
@@ -148,21 +120,22 @@ impl Desktop {
     }
 
     pub(super) fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.closing || self.close_prompt {
+        // A prompt that is no longer on screen must not keep the window from closing.
+        if self.closing || self.close_check || (self.close_prompt && w.has_active_dialog(cx)) {
             return;
         }
         if !self.ask_close {
             self.finish_close(false, w, cx);
             return;
         }
-        self.close_prompt = true;
+        self.close_check = true;
         let app = self.service.clone();
         let work = cx.background_spawn(async move { app.running_count() > 0 });
         cx.spawn_in(w, async move |this, cx| {
             let running = work.await;
             let _ = cx.update(|w, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.close_prompt = false;
+                    this.close_check = false;
                     this.finish_close(running && this.ask_close, w, cx);
                 });
             });
@@ -171,7 +144,7 @@ impl Desktop {
     }
 
     fn finish_close(&mut self, running: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let dirty = self.server.as_ref().is_some_and(|server| server.dirty(cx));
+        let dirty = self.dirty(cx);
         if !(dirty || running) {
             self.shutdown(w, cx);
             return;
@@ -226,44 +199,122 @@ impl Desktop {
         });
     }
 
+    fn dirty(&self, cx: &App) -> bool {
+        self.server.as_ref().is_some_and(|server| server.dirty(cx))
+    }
+
+    /// Asks Windows to hold a sign-out or shutdown while it would lose something.
+    fn hold_session(&mut self, w: &Window, cx: &App) {
+        let records = &self.registry.read(cx).records;
+        let reason = if records.iter().any(|record| active(text(record, "status"))) {
+            Some("Catalyst is saving your Minecraft worlds.")
+        } else if self.closing || !service::activity(cx).writes.is_empty() {
+            Some("Catalyst is finishing a server operation.")
+        } else if self.dirty(cx) {
+            Some("Catalyst has unsaved server edits.")
+        } else {
+            None
+        };
+        if self.session_hold != reason {
+            self.session_hold = reason;
+            window::hold_session(w, reason);
+        }
+    }
+
+    /// What the closing screen is waiting for.
+    pub(super) fn closing_status(&self, cx: &App) -> String {
+        let saving: Vec<_> = self
+            .registry
+            .read(cx)
+            .records
+            .iter()
+            .filter(|record| active(text(record, "status")))
+            .map(|record| text(record, "name"))
+            .collect();
+        closing_status(&saving, &service::activity(cx).writes)
+    }
+
     pub(super) fn shutdown(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.closing = true;
+        self.hold_session(w, cx);
+        // Dialogs sit above the closing screen, where they could still start new work.
+        w.close_all_dialogs(cx);
+        w.blur(cx);
         cx.notify();
         let timer = cx.background_executor().clone();
         let app = self.service.clone();
-        cx.spawn_in(w, async move |this, cx| {
-            loop {
-                let ready = cx
-                    .update(|w, cx| {
-                        if service::activity(cx).pending != 0 {
-                            return false;
-                        }
-                        let _ = this.update(cx, |_, cx| {
-                            run(
-                                app.clone(),
-                                "shutdown",
-                                json!([]),
-                                w,
-                                cx,
-                                |this, result, w, cx| match result {
-                                    Ok(_) => w.remove_window(),
-                                    Err(error) => {
-                                        this.closing = false;
-                                        this.closing_error = Some(error);
-                                        cx.notify();
-                                    }
-                                },
-                            )
-                        });
-                        true
-                    })
-                    .unwrap_or(true);
-                if ready {
-                    break;
-                }
+        // Servers stop right away: a long import or export must not delay saving worlds.
+        let stopped = cx.background_spawn(async move { app.shutdown() });
+        cx.spawn_in(w, async move |_, cx| {
+            stopped.await;
+            // Leaving now would cut off a file, import or backup that is still being written.
+            while cx
+                .update(|w, cx| {
+                    let busy = !service::activity(cx).writes.is_empty();
+                    if !busy {
+                        w.remove_window();
+                    }
+                    busy
+                })
+                .unwrap_or(false)
+            {
                 timer.timer(Duration::from_millis(100)).await;
             }
         })
         .detach();
+    }
+}
+
+fn active(status: &str) -> bool {
+    matches!(status, "Online" | "Starting" | "Stopping")
+}
+
+fn closing_status(saving: &[&str], writes: &[&str]) -> String {
+    let doing = |names: &[&str]| writes.iter().any(|action| names.contains(action));
+    let backup = doing(&["createBackup", "restoreBackup", "tickBackups"]);
+    if !saving.is_empty() {
+        let mut names = saving[..saving.len().min(3)].join(", ");
+        if saving.len() > 3 {
+            names += &format!(" and {} more", saving.len() - 3);
+        }
+        let backup = if backup {
+            " A backup has to finish too."
+        } else {
+            ""
+        };
+        return format!("Running servers are saving their worlds. Waiting for {names}.{backup}");
+    }
+    if backup {
+        "Waiting for a backup or restore to finish."
+    } else if doing(&["createServer", "importServer", "exportServer"]) {
+        "Waiting for a server's files to be written."
+    } else {
+        "Finishing up."
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closing_status;
+
+    #[::core::prelude::v1::test]
+    fn the_closing_screen_names_what_it_waits_for() {
+        assert_eq!(
+            closing_status(&["A", "B", "C", "D"], &["createBackup"]),
+            "Running servers are saving their worlds. Waiting for A, B, C and 1 more. A backup has to finish too."
+        );
+        assert_eq!(
+            closing_status(&[], &["sendCommand", "tickBackups"]),
+            "Waiting for a backup or restore to finish."
+        );
+        assert_eq!(
+            closing_status(&[], &["importServer"]),
+            "Waiting for a server's files to be written."
+        );
+        assert_eq!(closing_status(&[], &[]), "Finishing up.");
     }
 }

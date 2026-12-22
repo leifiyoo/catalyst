@@ -146,10 +146,20 @@ fn scrub_text(text: &str) -> String {
             | sk-[A-Za-z0-9_-]{16,}
             | gh[pousr]_[A-Za-z0-9]{20,}
             | xox[baprs]-[A-Za-z0-9-]{12,}
-        )\b",
+            | [A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}
+            | (?:discord(?:app)?\.com/api/(?:v\d+/)?webhooks|hooks\.slack\.com/services)/[A-Za-z0-9_/-]+
+        )",
         )
         .expect("valid standalone token pattern")
     });
+    // Login plugins take the player's password as a command, which the server logs.
+    static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?im)(issued server command: /(?:\w+:)?(?:login|log|l|register|reg|changepassword|changepass|cp|unregister)[\x20\t]+)[^\r\n]+",
+        )
+        .expect("valid login command pattern")
+    });
+    let text = LOGIN.replace_all(&text, |caps: &Captures| format!("{}{HIDDEN}", &caps[1]));
     let text = TOKEN.replace_all(&text, HIDDEN);
 
     static TABLE: LazyLock<Regex> = LazyLock::new(|| {
@@ -350,6 +360,22 @@ mod tests {
             (
                 "[INFO] endpoint jdbc:mysql://demo:fake%40dsn@db:3306/test",
                 "demo:fake%40dsn",
+            ),
+            (
+                "url: https://discord.com/api/webhooks/123456/fake-hook_value",
+                "fake-hook_value",
+            ),
+            (
+                // Split, because secret scanners take the whole made-up token for a real one.
+                concat!(
+                    "bot: MTIzNDU2Nzg5MDEyMzQ1Njc4.GfAkE1",
+                    ".fakefakefakefakefakefakefakefake"
+                ),
+                "fakefakefake",
+            ),
+            (
+                "[INFO]: Steve issued server command: /login fake-login",
+                "fake-login",
             ),
             ("[INFO] \x1b[31mpass\x1b[0mword=fake-color", "fake-color"),
         ] {

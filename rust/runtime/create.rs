@@ -104,9 +104,9 @@ fn create(app: &Arc<App>, input: &Value) -> Result<Value> {
                 downloaded.map(|bytes| (bytes, total.unwrap_or(0))),
             );
         }) {
-            eprintln!(
+            util::warn(&format!(
                 "Could not prepare Java for {name}; will try again when the server starts: {error:#}"
-            );
+            ));
         }
 
         let download_message = format!("Downloading {framework_name} {version}...");

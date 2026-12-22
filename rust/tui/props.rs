@@ -71,9 +71,37 @@ fn with_defaults(mut items: Vec<Value>) -> Vec<Value> {
     items
 }
 
+fn set(items: &mut Vec<Value>, key: &str, value: &str) {
+    let mut found = false;
+    for item in items.iter_mut().filter(|item| item["key"] == key) {
+        item["value"] = json!(value);
+        found = true;
+    }
+    if !found {
+        items.push(json!({"key": key, "value": value}));
+    }
+}
+
 impl Props {
     pub fn typing(&self) -> bool {
         self.searching
+    }
+
+    /// Shows saved rows with the same property still selected.
+    fn replace(&mut self, items: Vec<Value>) {
+        let selected = self
+            .shown()
+            .get(self.selected)
+            .map(|index| self.items[*index]["key"].clone());
+        self.items = with_defaults(items);
+        self.loaded = true;
+        if let Some(row) = self
+            .shown()
+            .iter()
+            .position(|index| Some(&self.items[*index]["key"]) == selected.as_ref())
+        {
+            self.selected = row;
+        }
     }
 
     fn shown(&self) -> Vec<usize> {
@@ -113,21 +141,30 @@ impl Tui {
         });
     }
 
-    fn props_save(&mut self, items: Vec<Value>) {
+    /// Changes the file as it is on disk now: Minecraft, the assistant and the file editor
+    /// also write it, and saving the rows from when the tab was opened would undo that.
+    fn props_save(&mut self, change: impl FnOnce(&mut Vec<Value>) + Send + 'static) {
         let id = self.sid();
-        self.run_list(
-            READ,
-            "saveServerProperties",
-            json!([id, items]),
-            move |t, r| {
-                if t.report(r, "Saved · restart to apply")
-                    && let Some(s) = t.server.as_mut().filter(|s| s.id == id)
-                {
-                    s.props.items = items;
-                    s.props.loaded = true;
-                }
-            },
-        );
+        self.run_list(READ, READ, json!([id.clone()]), move |t, r| {
+            let mut items = match r {
+                Ok(Value::Array(items)) => items,
+                Ok(_) => return t.fail("Could not read server.properties. Nothing was saved."),
+                Err(error) => return t.fail(error),
+            };
+            change(&mut items);
+            t.run_list(
+                READ,
+                "saveServerProperties",
+                json!([id.clone(), items]),
+                move |t, r| {
+                    if t.report(r, "Saved · restart to apply")
+                        && let Some(s) = t.server.as_mut().filter(|s| s.id == id)
+                    {
+                        s.props.replace(items);
+                    }
+                },
+            );
+        });
     }
 
     pub fn props_key(&mut self, key: &KeyEvent) -> bool {
@@ -169,28 +206,25 @@ impl Tui {
             KeyCode::Char('r') => self.props_enter(),
             KeyCode::Char(' ') | KeyCode::Enter => {
                 let Some(index) = index else { return true };
-                let mut items = props.items.clone();
-                let value = ui::text(&items[index], "value");
+                let name = ui::text(&props.items[index], "key");
+                let value = ui::text(&props.items[index], "value");
                 if key.code == KeyCode::Char(' ') || matches!(value.as_str(), "true" | "false") {
                     if matches!(value.as_str(), "true" | "false") {
-                        items[index]["value"] =
-                            json!(if value == "true" { "false" } else { "true" });
-                        self.props_save(items);
+                        let value = if value == "true" { "false" } else { "true" };
+                        self.props_save(move |items| set(items, &name, value));
                         return true;
                     }
                     if key.code == KeyCode::Char(' ') {
                         return true;
                     }
                 }
-                let name = ui::text(&items[index], "key");
                 let options = choices(&name);
                 if !options.is_empty() {
                     self.modal = Some(Modal::select(
                         name.clone(),
                         options.iter().map(|o| (*o).to_owned()).collect(),
                         move |t, choice| {
-                            items[index]["value"] = json!(options[choice]);
-                            t.props_save(items);
+                            t.props_save(move |items| set(items, &name, options[choice]));
                         },
                     ));
                     return true;
@@ -204,36 +238,29 @@ impl Tui {
                     if integer(&name) && value.parse::<i64>().is_err() {
                         return t.fail("Needs a whole number");
                     }
-                    items[index]["value"] = json!(value);
-                    t.props_save(items);
+                    t.props_save(move |items| set(items, &name, &value));
                 }));
             }
             KeyCode::Char('a') => {
-                let items = props.items.clone();
-                self.modal = Some(Modal::input(
-                    "New property",
-                    "key=value",
-                    "",
-                    move |t, entry| {
-                        let Some((key, value)) = entry.split_once('=') else {
-                            return t.fail("Use key=value");
-                        };
-                        let mut items = items;
-                        items.push(json!({"key": key.trim(), "value": value.trim()}));
-                        t.props_save(items);
-                    },
-                ));
+                self.modal = Some(Modal::input("New property", "key=value", "", |t, entry| {
+                    let Some((key, value)) = entry.split_once('=') else {
+                        return t.fail("Use key=value");
+                    };
+                    let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
+                    if key.is_empty() || key.starts_with('#') {
+                        return t.fail("Use key=value");
+                    }
+                    t.props_save(move |items| set(items, &key, &value));
+                }));
             }
             KeyCode::Char('d') => {
                 let Some(index) = index else { return true };
                 let name = ui::text(&props.items[index], "key");
-                let mut items = props.items.clone();
                 self.modal = Some(Modal::confirm(
                     "Remove property",
                     format!("Remove {name} from server.properties?"),
                     move |t| {
-                        items.remove(index);
-                        t.props_save(items);
+                        t.props_save(move |items| items.retain(|item| item["key"] != name));
                     },
                 ));
             }

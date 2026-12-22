@@ -37,6 +37,8 @@ struct OpenFile {
     revision: u64,
     saved_revision: u64,
     saved_content: String,
+    /// Reading may have replaced bytes that aren't UTF-8; the engine then refuses to save.
+    lossy: bool,
     _changes: Subscription,
 }
 
@@ -394,6 +396,7 @@ impl Files {
                                 input,
                                 revision: 0,
                                 saved_revision: 0,
+                                lossy: content.contains(char::REPLACEMENT_CHARACTER),
                                 saved_content: content,
                                 _changes: changes,
                             });
@@ -410,7 +413,8 @@ impl Files {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browse_ready() {
+        // A folder that is still loading must not swallow a save.
+        if !self.ready() {
             return;
         }
         let Some(editor) = self.editor.as_ref().filter(|editor| editor.dirty()) else {
@@ -445,7 +449,10 @@ impl Files {
                             editor.saved_content = content.to_string();
                             this.saved = !editor.dirty();
                         }
-                        this.list(this.dir.clone(), window, cx);
+                        // A folder opened just before the save is still on its way.
+                        if !this.listing {
+                            this.list(this.dir.clone(), window, cx);
+                        }
                     }
                     Err(error) => {
                         this.editor_error = Some(if error.contains("changed on disk") {

@@ -17,6 +17,8 @@ impl Desktop {
             });
         }
         self.page = page;
+        // An old error must not follow the user around the app.
+        self.closing_error = None;
         let (route, title, id) = match page {
             Page::Dashboard => ("/".into(), "Dashboard", None),
             Page::Servers => ("/servers".into(), "Servers", None),
@@ -65,6 +67,13 @@ impl Desktop {
         {
             return;
         }
+        let records = &self.registry.read(cx).records;
+        self.history.skip(back, |place| {
+            place
+                .server
+                .as_ref()
+                .is_none_or(|id| records.iter().any(|record| text(record, "id") == id))
+        });
         let Some(place) = self.history.peek(back).cloned() else {
             return;
         };

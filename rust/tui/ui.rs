@@ -44,6 +44,19 @@ pub fn bytes(value: u64) -> String {
     }
 }
 
+/// Terminal columns a character takes: two for most Asian characters and emoji.
+pub fn char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        1
+    } else {
+        Span::raw(&*ch.encode_utf8(&mut [0; 4])).width()
+    }
+}
+
+pub fn width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
 pub fn text(value: &Value, key: &str) -> String {
     match &value[key] {
         Value::String(text) => text.clone(),
@@ -279,6 +292,7 @@ pub enum Modal {
     Confirm {
         title: String,
         body: String,
+        scroll: u16,
         done: Box<dyn FnOnce(&mut Tui)>,
     },
     Select {
@@ -341,6 +355,7 @@ impl Modal {
         Self::Confirm {
             title: title.into(),
             body: body.into(),
+            scroll: 0,
             done: Box::new(done),
         }
     }
@@ -390,13 +405,29 @@ impl Modal {
                     })
                 }
             },
-            Modal::Confirm { title, body, done } => match key.code {
+            Modal::Confirm {
+                title,
+                body,
+                scroll,
+                done,
+            } => match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     done(tui);
                     None
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => None,
-                _ => Some(Modal::Confirm { title, body, done }),
+                code => Some(Modal::Confirm {
+                    title,
+                    body,
+                    scroll: match code {
+                        KeyCode::Up => scroll.saturating_sub(1),
+                        KeyCode::Down => scroll.saturating_add(1),
+                        KeyCode::PageUp => scroll.saturating_sub(10),
+                        KeyCode::PageDown => scroll.saturating_add(10),
+                        _ => scroll,
+                    },
+                    done,
+                }),
             },
             Modal::Select {
                 title,
@@ -491,25 +522,44 @@ impl Modal {
                     area,
                 );
             }
-            Modal::Confirm { title, body, .. } => {
-                let width = 64.min(screen.width);
-                let lines = body.lines().count() as u16 + 6;
+            Modal::Confirm {
+                title,
+                body,
+                scroll,
+                ..
+            } => {
+                let long = body.lines().count() > 10;
+                let width = if long { 100 } else { 64 }.min(screen.width);
+                // Borders and padding take six columns; a wrapped line must not hide the keys.
+                let inner = usize::from(width.saturating_sub(6)).max(1);
+                let rows: usize = body.lines().map(|line| 1 + self::width(line) / inner).sum();
+                let lines = rows.min(100) as u16 + 6;
                 let area = centered(screen, width, lines.max(5));
                 clear(frame, area);
-                let mut text = Text::from(body.clone());
-                text.push_line(Line::raw(""));
-                text.push_line(Line::from(vec![
+                let border = block(title.clone()).border_style(Style::new().fg(WARN));
+                let [text, _, keys] = Layout::vertical([
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
+                .areas(border.inner(area));
+                frame.render_widget(border, area);
+                frame.render_widget(
+                    Paragraph::new(body.clone())
+                        .wrap(Wrap { trim: false })
+                        .scroll((*scroll, 0)),
+                    text,
+                );
+                let mut choices = vec![
                     Span::styled("y", Style::new().fg(GOOD).add_modifier(Modifier::BOLD)),
                     Span::styled(" yes   ", dim()),
                     Span::styled("n", Style::new().fg(BAD).add_modifier(Modifier::BOLD)),
                     Span::styled(" no", dim()),
-                ]));
-                frame.render_widget(
-                    Paragraph::new(text)
-                        .wrap(Wrap { trim: false })
-                        .block(block(title.clone()).border_style(Style::new().fg(WARN))),
-                    area,
-                );
+                ];
+                if *scroll > 0 || rows > usize::from(text.height) {
+                    choices.push(Span::styled("   ↑↓ PgUp PgDn read all of it", dim()));
+                }
+                frame.render_widget(Paragraph::new(Line::from(choices)), keys);
             }
             Modal::Select {
                 title,

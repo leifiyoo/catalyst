@@ -191,17 +191,15 @@ impl Render for Overview {
                         })
                     })
                     .children(self.logs.iter().enumerate().map(|(index, line)| {
-                        let color = match text(line, "type") {
-                            "stderr" => p.danger,
-                            "system" => p.muted,
-                            _ => p.text,
+                        let color = match line.kind {
+                            console::Kind::Error => p.danger,
+                            console::Kind::System => p.muted,
+                            console::Kind::Output => p.text,
                         };
                         // One selectable run per line, time included, so copied text
                         // reads like the log file. Lines never shrink: the scroll column
                         // would squeeze a wrapped line to its minimum height and the next
                         // line would paint over it.
-                        let (body, highlights) =
-                            console::selectable(clock(line), text(line, "text"), color, p.tertiary);
                         div()
                             .w_full()
                             .flex_shrink_0()
@@ -210,9 +208,12 @@ impl Render for Overview {
                             .child(
                                 // Each line is its own run; the window's selection joins
                                 // them in reading order when a drag crosses lines.
-                                gpui_kit::base::SelectableText::new(("console-line", index), body)
-                                    .document_order(index as u64)
-                                    .highlights(highlights),
+                                gpui_kit::base::SelectableText::new(
+                                    ("console-line", index),
+                                    line.text.clone(),
+                                )
+                                .document_order(index as u64)
+                                .highlights(line.highlights(p.tertiary)),
                             )
                     })),
             )
@@ -312,12 +313,4 @@ fn address_chip(address: String, hidden: bool, configured: bool, p: Palette) -> 
                 .child(typography(TypeRole::RowTitle).child(shown)),
         )
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(address.clone())))
-}
-
-pub(super) fn clock(line: &Value) -> &str {
-    let stamp = text(line, "timestamp");
-    stamp
-        .split_once('T')
-        .and_then(|(_, time)| time.get(..8))
-        .unwrap_or(stamp)
 }

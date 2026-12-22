@@ -41,6 +41,22 @@ impl History {
         self.forward.clear();
     }
 
+    /// Forgets places in this direction that can't be opened any more, such as a deleted
+    /// server, so one of them doesn't block every step behind it.
+    pub fn skip(&mut self, back: bool, open: impl Fn(&Place) -> bool) {
+        let steps = if back {
+            &mut self.back
+        } else {
+            &mut self.forward
+        };
+        while steps
+            .last()
+            .is_some_and(|place| self.current.as_ref() == Some(place) || !open(place))
+        {
+            steps.pop();
+        }
+    }
+
     pub fn peek(&self, back: bool) -> Option<&Place> {
         if back {
             self.back.last()
@@ -95,5 +111,24 @@ mod tests {
 
         assert!(history.step(true) == Some(a));
         assert!(history.peek(false) == Some(&b));
+    }
+
+    #[::core::prelude::v1::test]
+    fn going_back_skips_a_deleted_server() {
+        let place = |page, server: Option<&str>| Place {
+            page,
+            server: server.map(str::to_owned),
+            tab: Tab::Overview,
+        };
+        let home = place(Page::Dashboard, None);
+        let list = place(Page::Servers, None);
+        let mut history = History::default();
+        history.visit(home.clone());
+        history.visit(list.clone());
+        history.visit(place(Page::Server, Some("gone")));
+        history.visit(list);
+
+        history.skip(true, |place| place.server.as_deref() != Some("gone"));
+        assert!(history.peek(true) == Some(&home));
     }
 }

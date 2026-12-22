@@ -45,6 +45,7 @@ pub(super) fn set(app: &App, id: &str, source: &Path) -> Result<Value> {
     picture
         .write_to(staged.as_file_mut(), ImageFormat::Png)
         .context("Couldn't save the icon in the server folder")?;
+    staged.as_file().sync_all()?;
     staged
         .persist(destination)
         .map_err(|error| error.error)

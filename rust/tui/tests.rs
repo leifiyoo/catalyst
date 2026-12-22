@@ -160,7 +160,10 @@ fn whitelist_and_banlist_wait_for_load_and_serialize_writes() {
     }
     complete(&mut tui, "getWhitelist", Ok(json!(["Existing"])));
     complete(&mut tui, "getBanlist", Ok(json!(["Existing"])));
-    for (switch, action) in [('w', "saveWhitelist"), ('b', "saveBanlist")] {
+    for (switch, read, action) in [
+        ('w', "getWhitelist", "saveWhitelist"),
+        ('b', "getBanlist", "saveBanlist"),
+    ] {
         key(&mut tui, KeyCode::Char(switch));
         key(&mut tui, KeyCode::Char('a'));
         tui.paste("First");
@@ -168,16 +171,26 @@ fn whitelist_and_banlist_wait_for_load_and_serialize_writes() {
         key(&mut tui, KeyCode::Char('a'));
         assert!(tui.modal.is_none());
         assert_eq!(pending(&tui), 1);
+        // The server banned or whitelisted someone after the tab was opened.
+        complete(&mut tui, read, Ok(json!(["Existing", "InGame"])));
         assert_eq!(
             complete(&mut tui, action, Ok(json!({})))[1],
-            json!(["Existing", "First"])
+            json!(["Existing", "InGame", "First"])
         );
         key(&mut tui, KeyCode::Char('a'));
         tui.paste("Second");
         key(&mut tui, KeyCode::Enter);
+        complete(&mut tui, read, Ok(json!(["Existing", "InGame", "First"])));
         assert_eq!(
             complete(&mut tui, action, Ok(json!({})))[1],
-            json!(["Existing", "First", "Second"])
+            json!(["Existing", "InGame", "First", "Second"])
+        );
+        key(&mut tui, KeyCode::Char('d'));
+        key(&mut tui, KeyCode::Enter);
+        complete(&mut tui, read, Ok(json!(["InGame", "Existing"])));
+        assert_eq!(
+            complete(&mut tui, action, Ok(json!({})))[1],
+            json!(["InGame"])
         );
     }
 }
@@ -205,18 +218,38 @@ fn properties_require_a_successful_read_and_keep_entries_across_writes() {
     key(&mut tui, KeyCode::Char('a'));
     assert!(tui.modal.is_none());
     assert_eq!(pending(&tui), 1);
+    // Minecraft wrote its own settings after the tab was opened.
+    let secret = json!({"key": "management-server-secret", "value": "generated"});
+    complete(
+        &mut tui,
+        "getServerProperties",
+        Ok(json!([existing, secret])),
+    );
+    let first = json!({"key": "first", "value": "value"});
     assert_eq!(
-        complete(&mut tui, "saveServerProperties", Ok(json!({})))[1][0],
-        existing
+        complete(&mut tui, "saveServerProperties", Ok(json!({})))[1],
+        json!([existing, secret, first])
     );
     key(&mut tui, KeyCode::Char('a'));
-    tui.paste("second=value");
+    tui.paste("first=changed");
     key(&mut tui, KeyCode::Enter);
-    let args = complete(&mut tui, "saveServerProperties", Ok(json!({})));
-    let items = args[1].as_array().unwrap();
-    assert_eq!(items[0], existing);
-    assert_eq!(items[items.len() - 2]["key"], "first");
-    assert_eq!(items.last().unwrap()["key"], "second");
+    complete(
+        &mut tui,
+        "getServerProperties",
+        Ok(json!([existing, secret, first])),
+    );
+    assert_eq!(
+        complete(&mut tui, "saveServerProperties", Ok(json!({})))[1],
+        json!([existing, secret, {"key": "first", "value": "changed"}])
+    );
+    key(&mut tui, KeyCode::Char('d'));
+    key(&mut tui, KeyCode::Enter);
+    complete(
+        &mut tui,
+        "getServerProperties",
+        Err("Could not read properties"),
+    );
+    assert_eq!(pending(&tui), 0);
 }
 
 #[test]
@@ -346,7 +379,7 @@ fn disk_conflict_can_keep_reload_or_overwrite_a_draft() {
     key(&mut tui, KeyCode::Enter);
     assert_eq!(
         complete(&mut tui, "writeServerFile", Ok(json!({}))),
-        json!(["test", "config.txt", "draft one\r\ntwo\r\n"]),
+        json!(["test", "config.txt", "draft one\r\ntwo\n"]),
     );
     tui.paste("unsaved ");
     ctrl(&mut tui, 's');
@@ -365,6 +398,189 @@ fn disk_conflict_can_keep_reload_or_overwrite_a_draft() {
     );
     assert!(!tui.server.as_ref().unwrap().files.dirty());
     assert!(screen(&mut tui, 80, 24).contains("external"));
+}
+
+#[test]
+fn the_editor_scrolls_sideways_and_keeps_untouched_line_breaks() {
+    let (_dir, mut tui) = tui();
+    open_editor(&mut tui, &format!("a\r\nb\n{}END", "x".repeat(200)));
+    key(&mut tui, KeyCode::Down);
+    key(&mut tui, KeyCode::Down);
+    assert!(!screen(&mut tui, 80, 24).contains("END"));
+    key(&mut tui, KeyCode::End);
+    assert!(screen(&mut tui, 80, 24).contains("END"));
+    key(&mut tui, KeyCode::Home);
+    key(&mut tui, KeyCode::Backspace);
+    key(&mut tui, KeyCode::Up);
+    key(&mut tui, KeyCode::End);
+    key(&mut tui, KeyCode::Enter);
+    ctrl(&mut tui, 's');
+    assert_eq!(
+        complete(&mut tui, "writeServerFile", Ok(json!({})))[2],
+        format!("a\r\n\r\nb{}END", "x".repeat(200)),
+    );
+}
+
+#[test]
+fn a_file_that_is_not_text_cannot_be_overwritten() {
+    let (_dir, mut tui) = tui();
+    open_editor(&mut tui, "level\u{fffd}data");
+    tui.paste("typed");
+    ctrl(&mut tui, 's');
+    assert_eq!(pending(&tui), 0);
+    assert!(!tui.server.as_ref().unwrap().files.dirty());
+    assert!(screen(&mut tui, 80, 24).contains("read-only"));
+    key(&mut tui, KeyCode::Esc);
+    assert!(!tui.typing());
+}
+
+#[test]
+fn a_finished_deletion_leaves_another_open_server_alone() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Overview);
+    key(&mut tui, KeyCode::Char('D'));
+    key(&mut tui, KeyCode::Enter);
+    tui.server = Some(ServerView::new("other".into()));
+    let deletion = tui.test_jobs.as_mut().unwrap().pop_front().unwrap();
+    open_editor(&mut tui, "draft");
+    tui.paste("unsaved ");
+    (deletion.2)(&mut tui, Ok(json!({})));
+    assert!(tui.view == View::Server);
+    assert!(tui.server.as_ref().unwrap().files.dirty());
+}
+
+#[test]
+fn assistant_proposals_never_carry_over_to_another_server() {
+    let (_dir, mut tui) = tui();
+    let reply = json!({"reply": "Sure", "actions": [
+        {"kind": "sendServerCommand", "serverId": "test", "command": "stop", "label": "Stop it"}
+    ]});
+    let ask = |tui: &mut Tui| {
+        tui.view = View::Assistant;
+        tui.paste("help");
+        key(tui, KeyCode::Enter);
+    };
+    tui.assistant_enter(Some("test".into()));
+    complete(&mut tui, "getAiAssistantSettings", Ok(json!({})));
+    ask(&mut tui);
+    complete(&mut tui, "sendAiAssistantMessage", Ok(reply.clone()));
+    assert!(screen(&mut tui, 100, 30).contains("Stop it"));
+    tui.assistant_enter(Some("other".into()));
+    complete(&mut tui, "getAiAssistantSettings", Ok(json!({})));
+    assert!(!screen(&mut tui, 100, 30).contains("Stop it"));
+
+    tui.assistant_enter(Some("test".into()));
+    complete(&mut tui, "getAiAssistantSettings", Ok(json!({})));
+    ask(&mut tui);
+    tui.assistant_enter(Some("other".into()));
+    complete(&mut tui, "sendAiAssistantMessage", Ok(reply));
+    assert!(!screen(&mut tui, 100, 30).contains("Stop it"));
+}
+
+#[test]
+fn a_late_search_result_does_not_replace_a_newer_page() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Content);
+    tui.content_enter();
+    complete(&mut tui, "listModrinthInstalls", Ok(json!([])));
+    let page = |title: &str| json!({"hits": [{"title": title}], "totalHits": 100});
+    complete(&mut tui, "searchModrinth", Ok(page("First")));
+    key(&mut tui, KeyCode::Char(']'));
+    key(&mut tui, KeyCode::Char(']'));
+    let late = tui.test_jobs.as_mut().unwrap().pop_front().unwrap();
+    complete(&mut tui, "searchModrinth", Ok(page("Third")));
+    (late.2)(&mut tui, Ok(page("Second")));
+    assert!(screen(&mut tui, 100, 24).contains("Third"));
+}
+
+#[test]
+fn a_proposed_file_is_shown_before_it_is_approved() {
+    let (_dir, mut tui) = tui();
+    tui.assistant_enter(Some("test".into()));
+    complete(&mut tui, "getAiAssistantSettings", Ok(json!({})));
+    tui.view = View::Assistant;
+    tui.paste("help");
+    key(&mut tui, KeyCode::Enter);
+    let content = format!("first: 1\n{}last: 2", "middle: 0\n".repeat(60));
+    let action = json!({
+        "kind": "writeServerFile", "serverId": "test", "relativePath": "plugins/a/config.yml",
+        "content": content, "label": "Tidy up", "basedOn": "fingerprint",
+    });
+    complete(
+        &mut tui,
+        "sendAiAssistantMessage",
+        Ok(json!({"reply": "Sure", "actions": [action]})),
+    );
+    ctrl(&mut tui, 'a');
+    let shown = screen(&mut tui, 100, 30);
+    for expected in ["plugins/a/config.yml", "62 lines", "first: 1", "y yes"] {
+        assert!(shown.contains(expected), "{expected}");
+    }
+    assert!(!shown.contains("last: 2"));
+    for _ in 0..5 {
+        key(&mut tui, KeyCode::PageDown);
+    }
+    assert!(screen(&mut tui, 100, 30).contains("last: 2"));
+    key(&mut tui, KeyCode::Char('y'));
+    let error = "The file changed since the assistant read it.";
+    assert_eq!(
+        complete(&mut tui, "applyAiAssistantAction", Err(error))[0],
+        action
+    );
+    assert!(screen(&mut tui, 100, 30).contains(error));
+}
+
+#[test]
+fn an_unreadable_folder_shows_no_entries_of_the_previous_one() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    complete(
+        &mut tui,
+        "listServerFiles",
+        Ok(json!([{"name": "old-entry", "path": "old-entry", "isDirectory": true}])),
+    );
+    assert!(screen(&mut tui, 100, 24).contains("old-entry"));
+    key(&mut tui, KeyCode::Char('r'));
+    complete(&mut tui, "listServerFiles", Err("Folder not found."));
+    let shown = screen(&mut tui, 100, 24);
+    assert!(!shown.contains("old-entry"));
+    assert!(shown.contains("Folder not found."));
+}
+
+#[test]
+fn a_rejected_player_name_comes_back_for_correction() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Players);
+    tui.players_enter();
+    complete(&mut tui, "getWhitelist", Ok(json!(["Existing"])));
+    complete(&mut tui, "getBanlist", Ok(json!([])));
+    key(&mut tui, KeyCode::Char('a'));
+    tui.paste("Tpyo");
+    key(&mut tui, KeyCode::Enter);
+    complete(&mut tui, "getWhitelist", Ok(json!(["Existing"])));
+    let error = "Minecraft does not know a player named Tpyo. Check the spelling.";
+    complete(&mut tui, "saveWhitelist", Err(error));
+    assert!(screen(&mut tui, 100, 24).contains(error));
+    key(&mut tui, KeyCode::Esc);
+    let shown = screen(&mut tui, 100, 24);
+    assert!(shown.contains("Whitelist player") && shown.contains("Tpyo"));
+    key(&mut tui, KeyCode::Esc);
+    assert!(screen(&mut tui, 100, 24).contains("Existing"));
+}
+
+#[test]
+fn restore_confirmation_shows_its_keys() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Backups);
+    tui.backups_enter();
+    complete(
+        &mut tui,
+        "getBackups",
+        Ok(json!([{"name": "Nightly", "filename": "a.zip"}])),
+    );
+    key(&mut tui, KeyCode::Char('r'));
+    assert!(screen(&mut tui, 80, 24).contains("y yes"));
 }
 
 #[test]

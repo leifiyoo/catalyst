@@ -33,6 +33,8 @@ pub(super) use project::remote_image;
 use project::{Details, Project, avatar};
 
 const PAGE_SIZE: u64 = 20;
+/// Project pages (with their readme) kept for going back and forth.
+const MAX_PROJECTS: usize = 32;
 const SORTS: [(&str, &str); 4] = [
     ("Relevance", "relevance"),
     ("Downloads", "downloads"),
@@ -320,7 +322,11 @@ impl Catalog {
         self.active = Some(project);
         self.gallery = 0;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
-        if !self.projects.contains_key(&id) {
+        // Opening a project again retries details that failed to load.
+        if matches!(self.projects.get(&id), None | Some(Some(Err(_)))) {
+            if self.projects.len() >= MAX_PROJECTS {
+                self.projects.retain(|_, details| details.is_none());
+            }
             self.load_details(id, window, cx);
         }
         cx.notify();
@@ -350,6 +356,11 @@ impl Catalog {
 
     fn entries(&self) -> &[Value] {
         self.installs.as_deref().unwrap_or_default()
+    }
+
+    /// A quick re-check of a known list stays silent so the page doesn't jump.
+    fn installs_notice(&self) -> bool {
+        self.installed_error.is_some() || (self.checking_installs && self.installs.is_none())
     }
 
     fn can_change(&self) -> bool {

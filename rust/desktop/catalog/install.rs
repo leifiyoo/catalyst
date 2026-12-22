@@ -101,6 +101,8 @@ impl Catalog {
                 .close_button(false)
                 .overlay_closable(false)
                 .on_cancel(move |_, _, cx| !cancel.read(cx).installing)
+                // Enter would close the dialog mid-install and hide a failure.
+                .on_ok(|_, _, _| false)
                 .child(view.clone())
         });
         content.update(cx, |this, _| this.dialog = Some(dialog));

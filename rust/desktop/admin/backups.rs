@@ -90,7 +90,7 @@ pub(super) struct Backups {
     history: Vec<Backup>,
     list_loading: bool,
     list_requested: bool,
-    list_stale: bool,
+    pub(super) list_stale: bool,
     list_feedback: Feedback,
     status_loading: bool,
     status_feedback: Feedback,

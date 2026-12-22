@@ -9,14 +9,17 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 const API: &str = "https://api.modrinth.com/v2/";
 const UA: &str = "Catalyst/1.0 (Modrinth API)";
 const TTL: Duration = Duration::from_secs(300);
+/// One install, update or removal at a time, downloads included.
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+/// Held only while files are swapped, so listing never waits for a download.
+static COMMIT_LOCK: Mutex<()> = Mutex::new(());
 type Responses = HashMap<Url, (Instant, Arc<Value>)>;
 static CACHE: LazyLock<Mutex<Responses>> = LazyLock::new(Mutex::default);
 
@@ -195,6 +198,9 @@ fn versions(
     game_version: Option<&str>,
 ) -> Result<Arc<Value>> {
     let mut url = endpoint(&["project", id, "version"])?;
+    // Changelogs make up much of the response and are never shown.
+    url.query_pairs_mut()
+        .append_pair("include_changelog", "false");
     if let Some(loader) = loader {
         url.query_pairs_mut()
             .append_pair("loaders", &json!([loader]).to_string());
@@ -285,6 +291,12 @@ fn find_version(
     game: Option<&str>,
 ) -> Result<Value> {
     if let Some(explicit) = explicit {
+        // One version is a few kilobytes; a project's whole list can be over a megabyte.
+        if let Ok(version) = cached(app, endpoint(&["version", explicit])?)
+            && text(&version, "project_id") == Some(id)
+        {
+            return Ok(Value::clone(&version));
+        }
         let data = versions(app, id, None, None)?;
         return array(&data)?
             .iter()
@@ -293,12 +305,51 @@ fn find_version(
             .context("Selected version was not found on Modrinth");
     }
     let data = versions(app, id, loader, game)?;
-    array(&data)?
-        .iter()
-        .rev()
-        .max_by_key(|v| published(v))
+    newest(array(&data)?.iter())
         .cloned()
         .context("No compatible versions found")
+}
+
+fn newest<'a>(versions: impl DoubleEndedIterator<Item = &'a Value>) -> Option<&'a Value> {
+    versions.rev().max_by_key(|v| published(v))
+}
+
+/// How far a build is from a release; unknown channels count as the least stable.
+fn channel(version: &Value) -> u8 {
+    match text(version, "version_type") {
+        Some("release") => 0,
+        Some("beta") => 1,
+        _ => 2,
+    }
+}
+
+/// The newest compatible build, or the installed one when nothing newer exists. Going back
+/// to an older build, or from a release to an alpha, can damage a plugin's saved data.
+fn find_update(
+    app: &App,
+    id: &str,
+    installed: Option<&str>,
+    loader: Option<&str>,
+    game: Option<&str>,
+) -> Result<Value> {
+    let data = versions(app, id, loader, game)?;
+    let versions = array(&data)?;
+    anyhow::ensure!(!versions.is_empty(), "No compatible versions found");
+    // A build that was taken down can't be compared; offer the newest one then.
+    let installed = installed.and_then(|version| {
+        cached(app, endpoint(&["version", version]).ok()?)
+            .ok()
+            .filter(|version| text(version, "project_id") == Some(id))
+    });
+    let Some(installed) = installed else {
+        return newest(versions.iter())
+            .cloned()
+            .context("No compatible versions found");
+    };
+    let update = newest(versions.iter().filter(|version| {
+        channel(version) <= channel(&installed) && published(version) > published(&installed)
+    }));
+    Ok(update.unwrap_or(&installed).clone())
 }
 
 fn folder(kind: &str) -> Result<&'static str> {
@@ -406,7 +457,11 @@ fn download(app: &App, file: &Value, dest: &Path) -> Result<()> {
     anyhow::ensure!(allowed(&url), "Modrinth downloads must use HTTPS");
     let response = app.http.get(url).send()?.error_for_status()?;
     anyhow::ensure!(allowed(response.url()), "Modrinth downloads must use HTTPS");
-    digest.copy(response, fs::File::create(dest)?)
+    let file = fs::File::create(dest)?;
+    digest.copy(response, &file)?;
+    // The old jar is deleted once this one is in place, so it has to be on disk by then.
+    file.sync_all()?;
+    Ok(())
 }
 
 struct FileChange {
@@ -618,6 +673,9 @@ impl<'a> Changes<'a> {
     }
 
     fn commit(self, manifest: &Path) -> Result<()> {
+        // Keeps the swap apart from a backup restore and from file edits.
+        let _editing = lock(&self.app.file_edits);
+        let _guard = lock(&COMMIT_LOCK);
         let mut applied = Vec::new();
         let result: Result<()> = (|| {
             for (i, change) in self.files.iter().enumerate() {
@@ -672,6 +730,10 @@ impl<'a> Changes<'a> {
     }
 }
 
+fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     a == b
         || cfg!(windows)
@@ -696,10 +758,10 @@ fn install(app: &App, server: &Path, request: &Value, update: bool) -> Result<Va
                 request[key] = existing[key].clone();
             }
         }
-        let version = find_version(
+        let version = find_update(
             app,
             id,
-            None,
+            text(existing, "versionId"),
             text(&request, "loader"),
             text(&request, "gameVersion"),
         )?;
@@ -757,12 +819,12 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
             args[2].as_str().filter(|s| !s.is_empty()),
         ),
         "listModrinthInstalls" => {
-            let _guard = INSTALL_LOCK.lock().unwrap();
             let id = util::arg(args, 0)?;
             let kind = util::arg(args, 1)?;
             let Ok(server) = app.server_path(id) else {
                 return Ok(json!([]));
             };
+            let _guard = lock(&COMMIT_LOCK);
             let (_, mut entries) = manifest(&server)?;
             entries.retain(|entry| {
                 text(entry, "projectType") == Some(kind)
@@ -771,7 +833,7 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
             Ok(Value::Array(entries))
         }
         "installModrinthProject" | "updateModrinthInstall" | "removeModrinthInstall" => {
-            let _guard = INSTALL_LOCK.lock().unwrap();
+            let _guard = lock(&INSTALL_LOCK);
             let update = action == "updateModrinthInstall";
             let result = (|| {
                 let server = app.server_path(util::arg(args, 0)?)?;
@@ -816,6 +878,80 @@ mod tests {
                 (None, None),
             ]
         );
+    }
+
+    fn respond(url: Url, value: Value) {
+        CACHE
+            .lock()
+            .unwrap()
+            .insert(url, (Instant::now() + TTL, Arc::new(value)));
+    }
+
+    #[test]
+    fn updates_never_downgrade_or_leave_the_release_channel() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        let id = "catalyst-update-fixture";
+        let build = |version: &str, kind: &str, day: u32| {
+            json!({"id": format!("{id}-{version}"), "project_id": id, "version_type": kind,
+                "date_published": format!("2024-01-{day:02}T00:00:00Z")})
+        };
+        let compatible = [
+            build("alpha", "alpha", 20),
+            build("beta", "beta", 9),
+            build("new", "release", 8),
+            build("old", "release", 1),
+        ];
+        // Installed on purpose from the full list; not tagged for this server's version.
+        let hotfix = build("hotfix", "release", 15);
+        for version in compatible.iter().chain([&hotfix]) {
+            respond(
+                endpoint(&["version", text(version, "id").unwrap()])?,
+                version.clone(),
+            );
+        }
+        let mut url = endpoint(&["project", id, "version"])?;
+        url.query_pairs_mut()
+            .append_pair("include_changelog", "false")
+            .append_pair("loaders", "[\"paper\"]")
+            .append_pair("game_versions", "[\"1.21\"]");
+        respond(url, json!(compatible));
+        for (installed, expected) in [
+            ("old", "new"),
+            ("new", "new"),
+            ("beta", "beta"),
+            ("alpha", "alpha"),
+            ("hotfix", "hotfix"),
+        ] {
+            let installed = format!("{id}-{installed}");
+            let found = find_update(&app, id, Some(&installed), Some("paper"), Some("1.21"))?;
+            assert_eq!(found["id"], format!("{id}-{expected}"), "from {installed}");
+        }
+
+        let (manifest, _) = manifest(root.path())?;
+        let entry = json!({"projectId": id, "projectType": "plugin", "fileName": "demo.jar",
+            "versionId": format!("{id}-hotfix"), "loader": "paper", "gameVersion": "1.21"});
+        util::write_json(&manifest, &json!([entry]))?;
+        fs::create_dir_all(root.path().join("plugins"))?;
+        fs::write(root.path().join("plugins/demo.jar"), b"hotfix")?;
+        let result = install(&app, root.path(), &json!({"projectId": id}), true)?;
+        assert_eq!(result["updated"], false);
+        assert_eq!(fs::read(root.path().join("plugins/demo.jar"))?, b"hotfix");
+        Ok(())
+    }
+
+    #[test]
+    fn listing_does_not_wait_for_a_running_download() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path().join("data"))?;
+        app.insert_server(json!({"id": "x", "name": "Test", "serverPath": root.path(), "framework": "Paper", "version": "1.21"}))?;
+        let _download = lock(&INSTALL_LOCK);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(call(&app, "listModrinthInstalls", &json!(["x", "plugin"])));
+        });
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(10))??, json!([]));
+        Ok(())
     }
 
     #[test]

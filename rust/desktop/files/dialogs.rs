@@ -345,6 +345,9 @@ impl Files {
             .close_button(false)
             .overlay_closable(false)
             .keyboard(!self.changing)
+            // Enter would close the dialog behind this view's back and leave the page
+            // waiting for it. A name field submits through its own Enter event.
+            .on_ok(|_, _, _| false)
             .on_cancel(move |_, _, cx| {
                 escape
                     .update(cx, |this, cx| {

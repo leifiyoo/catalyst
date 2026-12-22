@@ -22,6 +22,8 @@ pub struct Console {
     history: Vec<String>,
     cursor: Option<usize>,
     pub scroll: usize,
+    /// Lines that arrived while scrolled back, to keep the text in view from moving.
+    appended: usize,
     polled: Instant,
 }
 
@@ -35,9 +37,20 @@ impl Default for Console {
             history: Vec::new(),
             cursor: None,
             scroll: 0,
+            appended: 0,
             polled: Instant::now(),
         }
     }
+}
+
+/// The console keeps a fixed number of lines, so new ones push old ones out at the top.
+fn appended(old: &[(String, String)], new: &[(String, String)]) -> usize {
+    (new.len().saturating_sub(old.len())..new.len())
+        .find(|added| {
+            let kept = new.len() - added;
+            old[old.len() - kept..] == new[..kept]
+        })
+        .unwrap_or(new.len())
 }
 
 fn parse(lines: &Value) -> Vec<(String, String)> {
@@ -142,7 +155,7 @@ impl Console {
     fn update_lines(&mut self, lines: Vec<(String, String)>) {
         if lines != self.lines {
             if self.scroll > 0 {
-                self.scroll += lines.len().saturating_sub(self.lines.len());
+                self.appended += appended(&self.lines, &lines);
             }
             self.lines = lines;
             self.rows_width = None;
@@ -155,7 +168,13 @@ impl Console {
         }
         self.rows_width = Some(width);
         self.rows.clear();
-        for (kind, text) in &self.lines {
+        let appended = std::mem::take(&mut self.appended);
+        let first_new = self.lines.len().saturating_sub(appended);
+        let mut old_rows = 0;
+        for (index, (kind, text)) in self.lines.iter().enumerate() {
+            if index == first_new {
+                old_rows = self.rows.len();
+            }
             let base = match kind.as_str() {
                 "stderr" => Style::new().fg(BAD),
                 "system" => Style::new().fg(WARN),
@@ -166,16 +185,26 @@ impl Console {
             if cells.is_empty() {
                 self.rows.push(Line::raw(""));
             }
-            for chunk in cells.chunks(width) {
-                let mut spans: Vec<Span> = Vec::new();
-                for (ch, style) in chunk {
-                    match spans.last_mut() {
-                        Some(span) if span.style == *style => span.content.to_mut().push(*ch),
-                        _ => spans.push(Span::styled(ch.to_string(), *style)),
-                    }
+            let mut spans: Vec<Span> = Vec::new();
+            let mut used = 0;
+            for (ch, style) in cells {
+                let columns = ui::char_width(ch);
+                if used + columns > width {
+                    self.rows.push(Line::from(std::mem::take(&mut spans)));
+                    used = 0;
                 }
+                used += columns;
+                match spans.last_mut() {
+                    Some(span) if span.style == style => span.content.to_mut().push(ch),
+                    _ => spans.push(Span::styled(ch.to_string(), style)),
+                }
+            }
+            if !spans.is_empty() {
                 self.rows.push(Line::from(spans));
             }
+        }
+        if appended > 0 && self.scroll > 0 {
+            self.scroll += self.rows.len() - old_rows;
         }
     }
 }
@@ -329,5 +358,31 @@ mod tests {
         console.update_lines(vec![("stdout".into(), "fresh".into())]);
         console.wrap_rows(40);
         assert_eq!(console.rows[0].spans[0].content, "fresh");
+    }
+
+    #[test]
+    fn scrolled_back_text_stays_put_when_a_full_console_gets_wrapped_lines() {
+        let line = |text: &str| ("stdout".to_owned(), text.to_owned());
+        let mut console = Console::default();
+        console.update_lines((0..20).map(|i| line(&i.to_string())).collect());
+        console.wrap_rows(10);
+        console.scroll = 5;
+        let shown =
+            |console: &Console| console.rows[console.rows.len() - console.scroll - 1].to_string();
+        assert_eq!(shown(&console), "14");
+        let mut lines: Vec<_> = (2..20).map(|i| line(&i.to_string())).collect();
+        lines.extend([line(&"x".repeat(25)), line("last")]);
+        console.update_lines(lines);
+        console.wrap_rows(10);
+        assert_eq!(shown(&console), "14");
+    }
+
+    #[test]
+    fn wide_characters_wrap_at_the_edge_of_the_console() {
+        let mut console = Console::default();
+        console.update_lines(vec![("stdout".into(), "漢".repeat(12))]);
+        console.wrap_rows(11);
+        let widths: Vec<_> = console.rows.iter().map(Line::width).collect();
+        assert_eq!(widths, [10, 10, 4]);
     }
 }

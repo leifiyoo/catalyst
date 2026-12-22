@@ -42,7 +42,9 @@ public class PlayerJoinLeaveListener implements Listener {
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
                 try {
                     String brand = (String) player.getClass().getMethod("getClientBrandName").invoke(player);
-                    if (brand != null) dm.setPlayerClientBrand(uuid, brand);
+                    if (brand != null && !brand.isEmpty()) {
+                        dm.setPlayerClientBrand(uuid, ClientBrandListener.normalizeBrand(brand));
+                    }
                 } catch (ReflectiveOperationException ignored) {
                     // Not exposed by every Bukkit implementation.
                 }

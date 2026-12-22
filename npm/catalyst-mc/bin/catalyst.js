@@ -43,7 +43,7 @@ for (const signal of forwarded) {
 }
 // Windows sends console events to the app directly; the launcher only has to outlive them.
 if (process.platform === "win32") {
-  for (const signal of ["SIGINT", "SIGHUP"]) process.on(signal, () => {});
+  for (const signal of ["SIGINT", "SIGBREAK", "SIGHUP"]) process.on(signal, () => {});
 }
 child.on("error", (error) => {
   console.error(`Couldn't start Catalyst: ${error.message}`);

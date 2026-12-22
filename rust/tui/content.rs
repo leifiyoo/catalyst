@@ -30,6 +30,7 @@ pub struct Content {
     loading: bool,
     error: Option<String>,
     lookup: Option<Arc<()>>,
+    request: u64,
 }
 
 impl Content {
@@ -105,6 +106,8 @@ impl Tui {
         content.loading = true;
         content.error = None;
         content.page = page;
+        content.request += 1;
+        let request = content.request;
         let query = content.query.text.trim().to_owned();
         let id = target.id.clone();
         let args = json!([{
@@ -112,7 +115,11 @@ impl Tui {
             "gameVersion": target.version, "limit": PAGE, "offset": page * PAGE, "sort": "relevance",
         }]);
         self.run("searchModrinth", args, move |t, r| {
-            if let Some(s) = t.server.as_mut().filter(|s| s.id == id) {
+            if let Some(s) = t
+                .server
+                .as_mut()
+                .filter(|s| s.id == id && s.content.request == request)
+            {
                 s.content.loading = false;
                 match r {
                     Ok(value) => {

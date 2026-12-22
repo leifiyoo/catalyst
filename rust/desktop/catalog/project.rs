@@ -302,7 +302,8 @@ impl Catalog {
                                                         .rounded_full()
                                                         .disabled(self.gallery == 0)
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.gallery -= 1;
+                                                            this.gallery =
+                                                                this.gallery.saturating_sub(1);
                                                             cx.notify();
                                                         })),
                                                 )
@@ -317,10 +318,13 @@ impl Catalog {
                                                         .ghost()
                                                         .rounded_full()
                                                         .disabled(self.gallery + 1 == count)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.gallery += 1;
-                                                            cx.notify();
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.gallery = (this.gallery + 1)
+                                                                    .min(count - 1);
+                                                                cx.notify();
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .child(

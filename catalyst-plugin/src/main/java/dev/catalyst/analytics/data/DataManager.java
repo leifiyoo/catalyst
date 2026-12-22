@@ -30,6 +30,7 @@ import java.util.logging.Logger;
  */
 public class DataManager {
     private static final int MAX_HISTORY_SAMPLES = 1440;
+    private static final long NANOS_PER_SECOND = 1_000_000_000L;
 
     private final Supplier<FileConfiguration> config;
     private final Logger logger;
@@ -112,10 +113,13 @@ public class DataManager {
 
     public void recordJoin(String uuid, String name) {
         PlayerData pd = getOrCreatePlayer(uuid, name);
-        pd.name = name;
-        pd.lastJoin = Instant.now().toString();
-        pd.joinCount++;
-        pd.online = true;
+        synchronized (pd) {
+            pd.name = name;
+            pd.lastJoin = Instant.now().toString();
+            pd.joinCount++;
+            pd.online = true;
+            pd.countedAt = System.nanoTime();
+        }
         uniquePlayers.add(uuid);
         totalJoins.increment();
 
@@ -131,27 +135,60 @@ public class DataManager {
         dirty.set(true);
     }
 
+    /** Continues the session of a player who was already online when the plugin was reloaded. */
+    public void resumeSession(String uuid, String name) {
+        PlayerData pd = players.get(uuid);
+        if (pd == null) {
+            recordJoin(uuid, name);
+            return;
+        }
+        synchronized (pd) {
+            pd.online = true;
+            pd.countedAt = System.nanoTime();
+        }
+        dirty.set(true);
+    }
+
     public void recordLeave(String uuid) {
         PlayerData pd = players.get(uuid);
         if (pd != null) {
-            pd.online = false;
-            if (pd.lastJoin != null) {
-                try {
-                    Instant joinTime = Instant.parse(pd.lastJoin);
-                    long sessionSeconds = Instant.now().getEpochSecond() - joinTime.getEpochSecond();
-                    if (sessionSeconds > 0) {
-                        pd.totalPlayTimeSeconds += sessionSeconds;
-                    }
-                } catch (Exception ignored) {}
+            synchronized (pd) {
+                if (!pd.online) return;
+                countPlaytime(pd);
+                pd.online = false;
+                pd.lastLeave = Instant.now().toString();
             }
-            pd.lastLeave = Instant.now().toString();
             dirty.set(true);
         }
     }
 
+    /** Ends open sessions and saves. The server disables plugins without sending quit events. */
+    public void close() {
+        players.keySet().forEach(this::recordLeave);
+        saveAll();
+    }
+
+    /** Adds the time since the last count. The caller holds the player's lock. */
+    private boolean countPlaytime(PlayerData pd) {
+        long now = System.nanoTime();
+        if (!CatalystAnalyticsPlugin.isTrackingEnabled(config.get(), "track-playtime", "stats.play-time")) {
+            pd.countedAt = now;
+            return false;
+        }
+        long seconds = (now - pd.countedAt) / NANOS_PER_SECOND;
+        pd.totalPlayTimeSeconds += seconds;
+        pd.countedAt += seconds * NANOS_PER_SECOND;
+        return seconds > 0;
+    }
+
     public void recordChat(String uuid) {
         PlayerData pd = players.get(uuid);
-        if (pd != null) pd.chatMessages++;
+        if (pd != null) {
+            // Chat events arrive on several threads at once.
+            synchronized (pd) {
+                pd.chatMessages++;
+            }
+        }
         totalChatMessages.increment();
         dirty.set(true);
     }
@@ -334,16 +371,10 @@ public class DataManager {
      */
     public void updateOnlinePlaytimes() {
         for (PlayerData pd : players.values()) {
-            if (pd.online && pd.lastJoin != null) {
-                try {
-                    Instant joinTime = Instant.parse(pd.lastJoin);
-                    long elapsed = Instant.now().getEpochSecond() - joinTime.getEpochSecond();
-                    if (elapsed > 0) {
-                        pd.totalPlayTimeSeconds += elapsed;
-                        pd.lastJoin = Instant.now().toString();
-                        dirty.set(true);
-                    }
-                } catch (Exception ignored) {}
+            synchronized (pd) {
+                if (pd.online && countPlaytime(pd)) {
+                    dirty.set(true);
+                }
             }
         }
     }
@@ -397,146 +428,139 @@ public class DataManager {
      * reads directly from the filesystem. No API needed.
      */
     private void writeCombinedAnalyticsJson() throws IOException {
-        Path snapshot = dataFolder.toPath().resolve("analytics.json");
-        Path temporary = Files.createTempFile(snapshot.getParent(), "analytics-", ".tmp");
-        try {
-            Map<String, Object> combined = new LinkedHashMap<>();
-            FileConfiguration settings = config.get();
-            boolean geolocation = CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-geolocation", "stats.geolocation");
-            Double mspt = currentMspt;
+        Map<String, Object> combined = new LinkedHashMap<>();
+        FileConfiguration settings = config.get();
+        boolean geolocation = CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-geolocation", "stats.geolocation");
+        Double mspt = currentMspt;
 
-            // Overview
-            Map<String, Object> overview = new LinkedHashMap<>();
-            overview.put("currentOnline", getCurrentOnline());
-            overview.put("peakOnline", peakOnline);
-            overview.put("uniquePlayers", uniquePlayers.size());
-            overview.put("totalJoins", totalJoins.sum());
-            overview.put("newPlayers", getNewPlayerCount());
-            overview.put("returningPlayers", getReturningPlayerCount());
-            overview.put("averagePlayTimeSeconds", getAveragePlayTimeSeconds());
-            overview.put("totalChatMessages", totalChatMessages.sum());
-            overview.put("totalCommandsExecuted", totalCommandsExecuted.sum());
-            overview.put("totalBlocksPlaced", totalBlocksPlaced.sum());
-            overview.put("totalBlocksBroken", totalBlocksBroken.sum());
-            overview.put("totalDeaths", totalDeaths.sum());
-            overview.put("totalKills", totalKills.sum());
+        // Overview
+        Map<String, Object> overview = new LinkedHashMap<>();
+        overview.put("currentOnline", getCurrentOnline());
+        overview.put("peakOnline", peakOnline);
+        overview.put("uniquePlayers", uniquePlayers.size());
+        overview.put("totalJoins", totalJoins.sum());
+        overview.put("newPlayers", getNewPlayerCount());
+        overview.put("returningPlayers", getReturningPlayerCount());
+        overview.put("averagePlayTimeSeconds", getAveragePlayTimeSeconds());
+        overview.put("totalChatMessages", totalChatMessages.sum());
+        overview.put("totalCommandsExecuted", totalCommandsExecuted.sum());
+        overview.put("totalBlocksPlaced", totalBlocksPlaced.sum());
+        overview.put("totalBlocksBroken", totalBlocksBroken.sum());
+        overview.put("totalDeaths", totalDeaths.sum());
+        overview.put("totalKills", totalKills.sum());
 
-            // Current TPS and memory
-            Runtime rt = Runtime.getRuntime();
-            double usedMB = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
-            double maxMB = rt.maxMemory() / (1024.0 * 1024.0);
-            overview.put("memoryUsedMB", Math.round(usedMB * 10.0) / 10.0);
-            overview.put("memoryMaxMB", Math.round(maxMB * 10.0) / 10.0);
+        // Current TPS and memory
+        Runtime rt = Runtime.getRuntime();
+        double usedMB = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+        double maxMB = rt.maxMemory() / (1024.0 * 1024.0);
+        overview.put("memoryUsedMB", Math.round(usedMB * 10.0) / 10.0);
+        overview.put("memoryMaxMB", Math.round(maxMB * 10.0) / 10.0);
 
-            // Get latest TPS from history
-            if (!tpsHistory.isEmpty()) {
-                overview.put("currentTps", tpsHistory.get(tpsHistory.size() - 1).value);
-            }
-
-            if (mspt != null) {
-                overview.put("currentMspt", mspt);
-            }
-
-            // Hourly joins
-            Map<String, Long> hourlyJoinsStr = new LinkedHashMap<>();
-            for (Map.Entry<Integer, Long> entry : hourlyJoins.entrySet()) {
-                hourlyJoinsStr.put(String.valueOf(entry.getKey()), entry.getValue());
-            }
-            overview.put("hourlyJoins", hourlyJoinsStr);
-            overview.put("serverStartTime", serverStartTime);
-
-            combined.put("overview", overview);
-
-            // Players list
-            List<Map<String, Object>> playersList = new ArrayList<>();
-            for (PlayerData pd : players.values()) {
-                Map<String, Object> pm = new LinkedHashMap<>();
-                pm.put("uuid", pd.uuid);
-                pm.put("name", pd.name);
-                pm.put("online", pd.online);
-                pm.put("firstJoin", pd.firstJoin);
-                pm.put("lastJoin", pd.lastJoin);
-                pm.put("joinCount", pd.joinCount);
-                pm.put("totalPlayTimeSeconds", pd.totalPlayTimeSeconds);
-                pm.put("os", pd.os);
-                if (geolocation) {
-                    pm.put("country", pd.country);
-                }
-                pm.put("clientVersion", pd.clientVersion);
-                pm.put("clientBrand", pd.clientBrand);
-                pm.put("chatMessages", pd.chatMessages);
-                pm.put("deaths", pd.deaths);
-                pm.put("kills", pd.kills);
-                pm.put("blocksPlaced", pd.blocksPlaced);
-                pm.put("blocksBroken", pd.blocksBroken);
-                pm.put("commandsExecuted", pd.commandsExecuted);
-                playersList.add(pm);
-            }
-            combined.put("players", playersList);
-
-            // TPS history (last 100 entries)
-            combined.put("tps", buildTimeseriesList(tpsHistory, "tps", 100));
-
-            // MSPT history (last 100 entries)
-            combined.put("mspt", mspt == null ? List.of() : buildTimeseriesList(msptHistory, "mspt", 100));
-
-            // Memory history (last 100 entries)
-            List<Map<String, Object>> memList = new ArrayList<>();
-            int memStart = Math.max(0, memoryHistory.size() - 100);
-            for (int i = memStart; i < memoryHistory.size(); i++) {
-                TimestampedValue tv = memoryHistory.get(i);
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("timestamp", tv.timestamp);
-                m.put("usedMB", tv.value);
-                m.put("maxMB", tv.value2);
-                memList.add(m);
-            }
-            combined.put("memory", memList);
-
-            // Player count timeline (last 100 entries)
-            List<Map<String, Object>> timelineList = new ArrayList<>();
-            int tlStart = Math.max(0, playerCountTimeline.size() - 100);
-            for (int i = tlStart; i < playerCountTimeline.size(); i++) {
-                TimestampedValue tv = playerCountTimeline.get(i);
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("timestamp", tv.timestamp);
-                m.put("players", (int) tv.value);
-                timelineList.add(m);
-            }
-            combined.put("timeline", timelineList);
-
-            // Version distribution
-            combined.put("versions", buildAggregation(players.values(), pd -> pd.clientVersion, "version"));
-
-            // Client brand distribution
-            combined.put("clients", buildAggregation(players.values(), pd -> pd.clientBrand, "client"));
-
-            // OS distribution
-            combined.put("operatingSystems", buildAggregation(players.values(), pd -> pd.os, "os"));
-
-            // Tracking config (expose to UI)
-            Map<String, Boolean> trackingConfig = new LinkedHashMap<>();
-            trackingConfig.put("track-player-joins", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-player-joins", "stats.player-join-leave"));
-            trackingConfig.put("track-player-versions", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-player-versions", "stats.client-version"));
-            trackingConfig.put("track-player-clients", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-player-clients", "stats.client-os"));
-            trackingConfig.put("track-geolocation", geolocation);
-            trackingConfig.put("track-os", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-os", "stats.client-os"));
-            trackingConfig.put("track-tps", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-tps", "stats.tps-history"));
-            trackingConfig.put("track-ram", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-ram", "stats.memory-history"));
-            trackingConfig.put("track-playtime", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-playtime", "stats.play-time"));
-            trackingConfig.put("track-fps", settings.getBoolean("tracking.track-fps", true));
-            combined.put("trackingConfig", trackingConfig);
-
-            // Timestamp of this snapshot
-            combined.put("lastUpdated", Instant.now().toString());
-
-            try (Writer writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
-                gson.toJson(combined, writer);
-            }
-            Files.move(temporary, snapshot, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temporary);
+        // Get latest TPS from history
+        for (TimestampedValue latest : latest(tpsHistory, 1)) {
+            overview.put("currentTps", latest.value);
         }
+
+        if (mspt != null) {
+            overview.put("currentMspt", mspt);
+        }
+
+        // Hourly joins
+        Map<String, Long> hourlyJoinsStr = new LinkedHashMap<>();
+        for (Map.Entry<Integer, Long> entry : hourlyJoins.entrySet()) {
+            hourlyJoinsStr.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+        overview.put("hourlyJoins", hourlyJoinsStr);
+        overview.put("serverStartTime", serverStartTime);
+
+        combined.put("overview", overview);
+
+        // Players list
+        List<Map<String, Object>> playersList = new ArrayList<>();
+        for (PlayerData pd : players.values()) {
+            Map<String, Object> pm = new LinkedHashMap<>();
+            pm.put("uuid", pd.uuid);
+            pm.put("name", pd.name);
+            pm.put("online", pd.online);
+            pm.put("firstJoin", pd.firstJoin);
+            pm.put("lastJoin", pd.lastJoin);
+            pm.put("joinCount", pd.joinCount);
+            pm.put("totalPlayTimeSeconds", pd.totalPlayTimeSeconds);
+            pm.put("os", pd.os);
+            if (geolocation) {
+                pm.put("country", pd.country);
+            }
+            pm.put("clientVersion", pd.clientVersion);
+            pm.put("clientBrand", pd.clientBrand);
+            pm.put("chatMessages", pd.chatMessages);
+            pm.put("deaths", pd.deaths);
+            pm.put("kills", pd.kills);
+            pm.put("blocksPlaced", pd.blocksPlaced);
+            pm.put("blocksBroken", pd.blocksBroken);
+            pm.put("commandsExecuted", pd.commandsExecuted);
+            playersList.add(pm);
+        }
+        combined.put("players", playersList);
+
+        // TPS history (last 100 entries)
+        combined.put("tps", buildTimeseriesList(tpsHistory, "tps", 100));
+
+        // MSPT history (last 100 entries)
+        combined.put("mspt", mspt == null ? List.of() : buildTimeseriesList(msptHistory, "mspt", 100));
+
+        // Memory history (last 100 entries)
+        List<Map<String, Object>> memList = new ArrayList<>();
+        for (TimestampedValue tv : latest(memoryHistory, 100)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("timestamp", tv.timestamp);
+            m.put("usedMB", tv.value);
+            m.put("maxMB", tv.value2);
+            memList.add(m);
+        }
+        combined.put("memory", memList);
+
+        // Player count timeline (last 100 entries)
+        List<Map<String, Object>> timelineList = new ArrayList<>();
+        for (TimestampedValue tv : latest(playerCountTimeline, 100)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("timestamp", tv.timestamp);
+            m.put("players", (int) tv.value);
+            timelineList.add(m);
+        }
+        combined.put("timeline", timelineList);
+
+        // Version distribution
+        combined.put("versions", buildAggregation(players.values(), pd -> pd.clientVersion, "version"));
+
+        // Client brand distribution
+        combined.put("clients", buildAggregation(players.values(), pd -> pd.clientBrand, "client"));
+
+        // OS distribution
+        combined.put("operatingSystems", buildAggregation(players.values(), pd -> pd.os, "os"));
+
+        // Tracking config (expose to UI)
+        Map<String, Boolean> trackingConfig = new LinkedHashMap<>();
+        trackingConfig.put("track-player-joins", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-player-joins", "stats.player-join-leave"));
+        trackingConfig.put("track-player-versions", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-player-versions", "stats.client-version"));
+        trackingConfig.put("track-player-clients", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-player-clients", "stats.client-os"));
+        trackingConfig.put("track-geolocation", geolocation);
+        trackingConfig.put("track-os", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-os", "stats.client-os"));
+        trackingConfig.put("track-tps", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-tps", "stats.tps-history"));
+        trackingConfig.put("track-ram", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-ram", "stats.memory-history"));
+        trackingConfig.put("track-playtime", CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-playtime", "stats.play-time"));
+        trackingConfig.put("track-fps", settings.getBoolean("tracking.track-fps", true));
+        combined.put("trackingConfig", trackingConfig);
+
+        // Timestamp of this snapshot
+        combined.put("lastUpdated", Instant.now().toString());
+
+        saveJson("analytics.json", combined);
+    }
+
+    /** Copies the newest samples, because other threads add and trim samples during a save. */
+    static List<TimestampedValue> latest(List<TimestampedValue> history, int limit) {
+        TimestampedValue[] samples = history.toArray(new TimestampedValue[0]);
+        return Arrays.asList(samples).subList(Math.max(0, samples.length - limit), samples.length);
     }
 
     /**
@@ -544,9 +568,7 @@ public class DataManager {
      */
     private List<Map<String, Object>> buildTimeseriesList(List<TimestampedValue> history, String valueKey, int limit) {
         List<Map<String, Object>> list = new ArrayList<>();
-        int start = Math.max(0, history.size() - limit);
-        for (int i = start; i < history.size(); i++) {
-            TimestampedValue tv = history.get(i);
+        for (TimestampedValue tv : latest(history, limit)) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("timestamp", tv.timestamp);
             m.put(valueKey, tv.value);
@@ -658,6 +680,7 @@ public class DataManager {
         changed |= msptHistory.removeIf(v -> v.timestamp.compareTo(cutoffStr) < 0);
         changed |= memoryHistory.removeIf(v -> v.timestamp.compareTo(cutoffStr) < 0);
         changed |= playerCountTimeline.removeIf(v -> v.timestamp.compareTo(cutoffStr) < 0);
+        changed |= removeExpiredAddresses();
         if (changed) {
             dirty.set(true);
         }
@@ -665,10 +688,28 @@ public class DataManager {
         logger.info("Cleaned up data older than " + retentionDays + " days");
     }
 
+    /** The cache holds player IP addresses, so entries go once they no longer save a lookup. */
+    private boolean removeExpiredAddresses() {
+        FileConfiguration settings = config.get();
+        boolean geolocation = CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-geolocation", "stats.geolocation");
+        long oldest = Instant.now().getEpochSecond() - settings.getInt("geolocation.cache-minutes", 1440) * 60L;
+        return geoCache.values().removeIf(geo -> !geolocation || geo.cachedAt <= oldest);
+    }
+
+    /** Replaces the file in one step, so a crash or a full disk leaves the previous one intact. */
     private <T> void saveJson(String filename, T data) throws IOException {
-        File file = new File(dataFolder, filename);
-        try (Writer writer = new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8)) {
-            gson.toJson(data, writer);
+        Path file = dataFolder.toPath().resolve(filename);
+        Path temporary = Files.createTempFile(file.getParent(), filename + "-", ".tmp");
+        try {
+            try (FileOutputStream output = new FileOutputStream(temporary.toFile());
+                 Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
+                gson.toJson(data, writer);
+                writer.flush();
+                output.getFD().sync();
+            }
+            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 
@@ -676,11 +717,21 @@ public class DataManager {
         File file = new File(dataFolder, filename);
         if (!file.exists()) return null;
         try (Reader reader = new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8)) {
-            return gson.fromJson(reader, type);
+            T data = gson.fromJson(reader, type);
+            if (data != null) return data;
+            logger.warning(filename + " is empty.");
         } catch (Exception e) {
             logger.log(Level.WARNING, "Failed to load " + filename, e);
-            return null;
         }
+        // The next save writes this file again, so keep what is left of it for a manual repair.
+        try {
+            Path damaged = dataFolder.toPath().resolve(filename + ".corrupt");
+            Files.copy(file.toPath(), damaged, StandardCopyOption.REPLACE_EXISTING);
+            logger.warning("Kept the unreadable file as " + damaged.getFileName());
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Could not keep a copy of " + filename, e);
+        }
+        return null;
     }
 
     // ========== Inner Data Classes ==========
@@ -695,6 +746,8 @@ public class DataManager {
         public long totalPlayTimeSeconds = 0;
         public boolean online = false;
         public transient boolean isNew = false;
+        /** Playtime is counted up to this System.nanoTime() value. */
+        transient long countedAt;
         public String country;
         public String region;
         public String city;

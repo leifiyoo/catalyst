@@ -1,4 +1,4 @@
-use super::{files, managed_root};
+use super::{copy_buffered, files, managed_root, precompressed};
 use crate::{App, util};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -183,7 +183,7 @@ fn unpack_with_limits(
                 .write(true)
                 .create_new(true)
                 .open(output)?;
-            let written = io::copy(&mut entry.by_ref().take(size), &mut file)?;
+            let written = copy_buffered(entry.by_ref().take(size), &mut file)?;
             ensure!(
                 written == size && entry.read(&mut [0])? == 0,
                 "Invalid uncompressed file size in archive"
@@ -299,8 +299,12 @@ fn write_archive(
             let file = File::open(entry.path())?;
             let size = file.metadata()?.len();
             ensure!(size <= remaining, "The server is too large to export.");
-            zip.start_file(name, options(size))?;
-            let written = io::copy(&mut file.take(remaining + 1), &mut zip)?;
+            let mut options = options(size);
+            if precompressed(entry.path()) {
+                options = options.compression_method(CompressionMethod::Stored);
+            }
+            zip.start_file(name, options)?;
+            let written = copy_buffered(file.take(remaining + 1), &mut zip)?;
             ensure!(written <= remaining, "The server is too large to export.");
             remaining -= written;
         }

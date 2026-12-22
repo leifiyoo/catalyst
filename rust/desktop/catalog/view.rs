@@ -5,7 +5,7 @@ impl Catalog {
         let p = Palette::of(cx);
         column()
             .gap_2()
-            .when(self.checking_installs, |el| {
+            .when(self.checking_installs && self.installs.is_none(), |el| {
                 el.child(
                     typography(TypeRole::Subhead)
                         .text_color(p.muted)
@@ -180,10 +180,9 @@ impl Render for Catalog {
                     ),
                 )
                 .children(self.feedback(cx))
-                .when(
-                    self.checking_installs || self.installed_error.is_some(),
-                    |el| el.child(self.installs_status(cx)),
-                )
+                .when(self.installs_notice(), |el| {
+                    el.child(self.installs_status(cx))
+                })
                 .child(faded(
                     scroll((ElementId::from("modrinth-project"), project.id.clone()))
                         .child(self.details_view(project, cx).pb(px(Metrics::PAGE_INSET))),
@@ -198,9 +197,13 @@ impl Render for Catalog {
                 &["Explore", "Installed"],
                 usize::from(self.show_installed),
                 120.,
-                move |index, _, cx| {
+                move |index, window, cx| {
                     let _ = target.update(cx, |this, cx| {
                         this.show_installed = index == 1;
+                        // Files may have been removed or restored since the last check.
+                        if this.show_installed {
+                            this.refresh_installs(window, cx);
+                        }
                         cx.notify();
                     });
                 },
@@ -208,10 +211,9 @@ impl Render for Catalog {
                 cx,
             ))
             .children(self.feedback(cx))
-            .when(
-                self.checking_installs || self.installed_error.is_some(),
-                |el| el.child(self.installs_status(cx)),
-            );
+            .when(self.installs_notice(), |el| {
+                el.child(self.installs_status(cx))
+            });
         if self.show_installed {
             root.child(faded(
                 scroll("modrinth-installed").child(self.installed_view(cx)),

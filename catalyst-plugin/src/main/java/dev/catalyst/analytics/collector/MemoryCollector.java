@@ -15,8 +15,7 @@ public class MemoryCollector {
     }
 
     public void start() {
-        int intervalSeconds = plugin.getConfig().getInt("collection.memory-interval", 60);
-        long intervalTicks = intervalSeconds * 20L;
+        long intervalTicks = CatalystAnalyticsPlugin.intervalTicks(plugin.getConfig(), "collection.memory-interval", 60);
 
         Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, () -> {
             Runtime runtime = Runtime.getRuntime();

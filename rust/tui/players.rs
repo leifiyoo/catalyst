@@ -46,22 +46,73 @@ impl Tui {
         }
     }
 
-    fn players_save(&mut self, banned: bool, list: Vec<String>) {
-        let id = self.sid();
+    /// Changes the list as it is on disk now: the running server also edits it, and saving
+    /// the list from when the tab was opened would undo its bans.
+    fn players_save(
+        &mut self,
+        id: String,
+        banned: bool,
+        change: impl FnOnce(&mut Vec<String>) + Send + 'static,
+        failed: impl FnOnce(&mut Tui) + Send + 'static,
+    ) {
         let index = usize::from(banned);
         let action = if banned {
             "saveBanlist"
         } else {
             "saveWhitelist"
         };
-        self.run_list(READ[index], action, json!([id, list]), move |t, r| {
-            if t.report(r, "Saved")
-                && let Some(s) = t.server.as_mut().filter(|s| s.id == id)
-            {
-                s.players.lists[index] = list;
-                s.players.loaded[index] = true;
-            }
+        let read = READ[index];
+        self.run_list(read, read, json!([id.clone()]), move |t, r| {
+            let list = r.and_then(|value| {
+                serde_json::from_value::<Vec<String>>(value)
+                    .map_err(|_| "Could not read the player list.".to_owned())
+            });
+            let mut list = match list {
+                Ok(list) => list,
+                Err(error) => {
+                    t.fail(error);
+                    return failed(t);
+                }
+            };
+            change(&mut list);
+            t.run_list(read, action, json!([id.clone(), list]), move |t, r| {
+                if !t.report(r, "Saved") {
+                    failed(t);
+                } else if let Some(s) = t.server.as_mut().filter(|s| s.id == id) {
+                    s.players.lists[index] = list;
+                    s.players.loaded[index] = true;
+                }
+            });
         });
+    }
+
+    /// Asks for a name. A rejected one, such as a typo, comes back here to be corrected.
+    fn player_add(&mut self, id: String, banned: bool, initial: String) {
+        self.show(Modal::input(
+            if banned {
+                "Ban player"
+            } else {
+                "Whitelist player"
+            },
+            "Minecraft username",
+            initial,
+            move |t, name| {
+                if name.is_empty() {
+                    return;
+                }
+                let (retry, typed) = (id.clone(), name.clone());
+                t.players_save(
+                    id,
+                    banned,
+                    move |list| {
+                        if !list.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                            list.push(name);
+                        }
+                    },
+                    move |t| t.player_add(retry, banned, typed),
+                );
+            },
+        ));
     }
 
     pub fn players_key(&mut self, key: &KeyEvent) -> bool {
@@ -93,36 +144,23 @@ impl Tui {
             KeyCode::Char('r') => self.players_enter(),
             KeyCode::Char('a') => {
                 let banned = players.banned;
-                let existing = players.lists[current].clone();
-                self.modal = Some(Modal::input(
-                    if banned {
-                        "Ban player"
-                    } else {
-                        "Whitelist player"
-                    },
-                    "Minecraft username",
-                    "",
-                    move |t, name| {
-                        if name.is_empty() || existing.iter().any(|n| n.eq_ignore_ascii_case(&name))
-                        {
-                            return;
-                        }
-                        let mut list = existing;
-                        list.push(name);
-                        t.players_save(banned, list);
-                    },
-                ));
+                let id = self.sid();
+                self.player_add(id, banned, String::new());
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 let banned = players.banned;
-                let mut list = players.lists[current].clone();
-                if players.selected < list.len() {
-                    let name = list.remove(players.selected);
+                if let Some(name) = players.lists[current].get(players.selected).cloned() {
+                    let id = self.sid();
                     self.modal = Some(Modal::confirm(
                         "Remove player",
                         format!("Remove {name}?"),
                         move |t| {
-                            t.players_save(banned, list);
+                            t.players_save(
+                                id,
+                                banned,
+                                move |list| list.retain(|n| !n.eq_ignore_ascii_case(&name)),
+                                |_| {},
+                            );
                         },
                     ));
                 }

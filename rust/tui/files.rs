@@ -28,7 +28,11 @@ pub struct Editor {
     row: usize,
     col: usize,
     top: usize,
-    crlf: bool,
+    left: usize,
+    /// Whether each line break is a Windows one, so a save changes only what was edited.
+    breaks: Vec<bool>,
+    /// Bytes that are not UTF-8 were already replaced for display; saving would lose them.
+    read_only: bool,
     dirty: bool,
     quitting: bool,
     expected: String,
@@ -39,22 +43,24 @@ pub struct Editor {
 
 impl Editor {
     fn new(path: String, content: &str) -> Self {
-        let crlf = content.contains("\r\n");
         let mut lines: Vec<Vec<char>> = content
-            .replace("\r\n", "\n")
             .split('\n')
             .map(|line| line.chars().collect())
             .collect();
-        if lines.is_empty() {
-            lines.push(Vec::new());
-        }
+        let last = lines.len() - 1;
+        let breaks = lines[..last]
+            .iter_mut()
+            .map(|line| line.pop_if(|ch| *ch == '\r').is_some())
+            .collect();
         Self {
             path,
             lines,
             row: 0,
             col: 0,
             top: 0,
-            crlf,
+            left: 0,
+            breaks,
+            read_only: content.contains('\u{fffd}'),
             dirty: false,
             quitting: false,
             expected: content.to_owned(),
@@ -65,12 +71,16 @@ impl Editor {
     }
 
     fn text(&self) -> String {
-        let separator = if self.crlf { "\r\n" } else { "\n" };
-        self.lines
-            .iter()
-            .map(|line| line.iter().collect::<String>())
-            .collect::<Vec<_>>()
-            .join(separator)
+        let mut text = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            text.extend(line);
+            match self.breaks.get(index) {
+                Some(true) => text.push_str("\r\n"),
+                Some(false) => text.push('\n'),
+                None => {}
+            }
+        }
+        text
     }
 
     fn clamp(&mut self) {
@@ -117,6 +127,9 @@ impl Editor {
             KeyCode::End => self.col = self.lines[self.row].len(),
             KeyCode::Enter => {
                 let rest = self.lines[self.row].split_off(self.col);
+                let crlf = self.breaks.get(self.row).or(self.breaks.last());
+                let crlf = crlf.copied().unwrap_or(false);
+                self.breaks.insert(self.row, crlf);
                 self.row += 1;
                 self.lines.insert(self.row, rest);
                 self.col = 0;
@@ -129,6 +142,7 @@ impl Editor {
                 } else if self.row > 0 {
                     let line = self.lines.remove(self.row);
                     self.row -= 1;
+                    self.breaks.remove(self.row);
                     self.col = self.lines[self.row].len();
                     self.lines[self.row].extend(line);
                 }
@@ -139,6 +153,7 @@ impl Editor {
                     self.lines[self.row].remove(self.col);
                 } else if self.row + 1 < self.lines.len() {
                     let next = self.lines.remove(self.row + 1);
+                    self.breaks.remove(self.row);
                     self.lines[self.row].extend(next);
                 }
                 self.edited();
@@ -159,10 +174,35 @@ impl Editor {
         }
     }
 
+    /// Scrolls sideways so that the cursor stays inside `width` columns.
+    fn follow_cursor(&mut self, width: usize) {
+        let mut used = 0;
+        let first = self.lines[self.row][..self.col]
+            .iter()
+            .rposition(|ch| {
+                used += ui::char_width(*ch);
+                used >= width
+            })
+            .map_or(0, |index| index + 1);
+        self.left = if first == 0 {
+            0
+        } else {
+            self.left.clamp(first, self.col)
+        };
+    }
+
     fn edited(&mut self) {
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
     }
+}
+
+/// The terminal drops tabs and other control characters, which would shift the cursor.
+fn printable(chars: &[char]) -> String {
+    chars
+        .iter()
+        .map(|ch| if ch.is_control() { ' ' } else { *ch })
+        .collect()
 }
 
 impl Files {
@@ -209,15 +249,23 @@ impl Tui {
             "listServerFiles",
             json!([id.clone(), path.clone()]),
             move |t, r| {
-                if let (Ok(Value::Array(entries)), Some(s)) =
-                    (r, t.server.as_mut().filter(|s| s.id == id))
-                    && s.files.path == path
-                {
-                    s.files.entries = entries;
-                    s.files.selected = s
-                        .files
-                        .selected
-                        .min(s.files.entries.len().saturating_sub(1));
+                let Some(s) = t
+                    .server
+                    .as_mut()
+                    .filter(|s| s.id == id && s.files.path == path)
+                else {
+                    return;
+                };
+                // Entries of another folder must not stay selectable under this path.
+                let (entries, error) = match r {
+                    Ok(Value::Array(entries)) => (entries, None),
+                    Ok(_) => (Vec::new(), Some("Could not read this folder.".to_owned())),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                s.files.selected = s.files.selected.min(entries.len().saturating_sub(1));
+                s.files.entries = entries;
+                if let Some(error) = error {
+                    t.fail(error);
                 }
             },
         );
@@ -341,7 +389,9 @@ impl Tui {
         }
         if let Some(editor) = files.editor.as_mut() {
             match key.code {
-                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('s')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && !editor.read_only =>
+                {
                     if !editor.saving {
                         if editor.conflicted {
                             editor.quitting = false;
@@ -359,6 +409,17 @@ impl Tui {
                     } else {
                         files.editor = None;
                     }
+                }
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End => editor.key(key),
+                _ if editor.read_only => {
+                    self.notify("Read-only: this file is not UTF-8 text");
                 }
                 _ => editor.key(key),
             }
@@ -476,11 +537,16 @@ impl Tui {
         let files = &mut server.files;
         if let Some(editor) = files.editor.as_mut() {
             let title = format!(
-                "{}{}  Ln {}, Col {}  (Ctrl-S save · Esc close)",
+                "{}{}  Ln {}, Col {}  ({} · Esc close)",
                 editor.path,
                 if editor.dirty { " ●" } else { "" },
                 editor.row + 1,
-                editor.col + 1
+                editor.col + 1,
+                if editor.read_only {
+                    "read-only"
+                } else {
+                    "Ctrl-S save"
+                }
             );
             let block = ui::block(title);
             let inner = block.inner(area);
@@ -496,6 +562,9 @@ impl Tui {
                 editor.top = editor.row + 1 - height;
             }
             let number_width = editor.lines.len().to_string().len();
+            let width = usize::from(inner.width).saturating_sub(number_width + 1);
+            editor.follow_cursor(width);
+            let left = editor.left;
             let lines: Vec<Line> = editor
                 .lines
                 .iter()
@@ -505,16 +574,15 @@ impl Tui {
                 .map(|(index, line)| {
                     Line::from(vec![
                         Span::styled(format!("{:>number_width$} ", index + 1), dim()),
-                        Span::raw(line.iter().collect::<String>()),
+                        Span::raw(printable(
+                            &line[left.min(line.len())..(left + width).min(line.len())],
+                        )),
                     ])
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
-            let prefix: String = editor.lines[editor.row]
-                .iter()
-                .take(editor.col.min(usize::from(inner.width)))
-                .collect();
-            let offset = number_width + 1 + Line::raw(prefix).width();
+            let prefix = printable(&editor.lines[editor.row][left..editor.col]);
+            let offset = number_width + 1 + ui::width(&prefix);
             let x = inner.x + offset.min(usize::from(inner.width - 1)) as u16;
             let y = inner.y + (editor.row - editor.top) as u16;
             frame.set_cursor_position((x, y));

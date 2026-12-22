@@ -24,12 +24,18 @@ use std::{
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const WORLD_SAVE: &str = "save-all flush";
+/// The periodic save leaves out "flush", which stalls the server until every chunk is written.
+const PERIODIC_SAVE: &str = "save-all";
 const STOP_COMMANDS: &str = "save-all flush\nstop";
 const WORLD_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// A stopping server counts as hung after this long without any console output. Large worlds
+/// need minutes to save, and terminating Java earlier loses or corrupts chunks.
+const STOP_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
+/// A server that keeps logging errors must not block Catalyst from closing forever.
+const STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 15 * 60 });
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 const MEMORY_INTERVAL: Duration = Duration::from_secs(30);
-const BACKUP_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+const BACKUP_SAVE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_LOG_LINES: usize = 500;
 const MAX_QUEUED_COMMANDS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 2 * 1024 * 1024;
@@ -119,7 +125,10 @@ enum Phase {
     Preparing,
     Running,
     Draining,
-    Stopping(Instant),
+    Stopping {
+        since: Instant,
+        last_output: Instant,
+    },
     Finishing,
     Finished,
 }
@@ -140,6 +149,22 @@ struct State {
     backup: BackupSave,
     backup_plain_save: bool,
     readers: u8,
+}
+
+impl Phase {
+    fn stopping_now() -> Self {
+        let now = Instant::now();
+        Self::Stopping {
+            since: now,
+            last_output: now,
+        }
+    }
+
+    fn stop_timed_out(self, now: Instant) -> bool {
+        matches!(self, Self::Stopping { since, last_output }
+            if now.duration_since(last_output) >= STOP_TIMEOUT
+                || now.duration_since(since) >= STOP_LIMIT)
+    }
 }
 
 impl State {
@@ -270,7 +295,7 @@ pub fn shutdown(app: &Arc<App>) {
     });
 }
 
-fn log(app: &App, id: &str, text: &str, kind: &str) {
+pub(crate) fn log(app: &App, id: &str, text: &str, kind: &str) {
     let line = json!({"timestamp": util::now(), "text": text, "type": kind});
     let mut logs = app.runtime.logs.lock().unwrap();
     let lines = if let Some(lines) = logs.get_mut(id) {
@@ -566,9 +591,12 @@ fn read_output(
             let mut state = instance.state.lock().unwrap();
             if !matches!(
                 state.phase,
-                Phase::Running | Phase::Draining | Phase::Stopping(_)
+                Phase::Running | Phase::Draining | Phase::Stopping { .. }
             ) {
                 return;
+            }
+            if let Phase::Stopping { last_output, .. } = &mut state.phase {
+                *last_output = Instant::now();
             }
             if kind == "stderr" || stdout(&app, &id, &instance, &mut state, raw) {
                 log(&app, &id, raw, kind);
@@ -723,7 +751,7 @@ fn supervise(app: &Arc<App>, id: &str, instance: &Instance, mut child: Child, pl
         let now = Instant::now();
         let mut state = instance.state.lock().unwrap();
         match state.phase {
-            Phase::Stopping(deadline) if now >= deadline => {
+            phase if phase.stop_timed_out(now) => {
                 log(
                     app,
                     id,
@@ -757,7 +785,7 @@ fn supervise(app: &Arc<App>, id: &str, instance: &Instance, mut child: Child, pl
                 }
                 if now >= next_save && state.ready && state.backup == BackupSave::Idle {
                     next_save = now + WORLD_SAVE_INTERVAL;
-                    let _ = state.send(WORLD_SAVE);
+                    let _ = state.send(PERIODIC_SAVE);
                 }
                 if now >= next_stats {
                     next_stats = now + STATS_INTERVAL;
@@ -868,7 +896,7 @@ fn stop_instance(app: &App, id: &str, instance: &Instance) -> Result<()> {
         }
         Phase::Running => {
             let result = status(app, id, "Stopping", None, false);
-            state.phase = Phase::Stopping(Instant::now() + STOP_TIMEOUT);
+            state.phase = Phase::stopping_now();
             if let Some(input) = state.input.take() {
                 input.stop();
             }
@@ -876,7 +904,7 @@ fn stop_instance(app: &App, id: &str, instance: &Instance) -> Result<()> {
             result
         }
         Phase::Draining => {
-            state.phase = Phase::Stopping(Instant::now() + STOP_TIMEOUT);
+            state.phase = Phase::stopping_now();
             instance.changed.notify_all();
             Ok(())
         }
@@ -1024,6 +1052,22 @@ mod tests {
         let mut stdin = Vec::new();
         write_command(&mut stdin, STOP_COMMANDS).unwrap();
         assert_eq!(stdin, b"save-all flush\nstop\n");
+    }
+
+    #[test]
+    fn a_stopping_server_is_only_terminated_once_it_goes_silent() {
+        let start = Instant::now();
+        let stopping = |last_output| Phase::Stopping {
+            since: start,
+            last_output,
+        };
+        assert!(!stopping(start).stop_timed_out(start + STOP_TIMEOUT / 2));
+        assert!(stopping(start).stop_timed_out(start + STOP_TIMEOUT));
+        // Output while saving postpones the deadline, up to the overall limit.
+        let saving = stopping(start + STOP_TIMEOUT);
+        assert!(!saving.stop_timed_out(start + STOP_TIMEOUT + STOP_TIMEOUT / 2));
+        assert!(stopping(start + STOP_LIMIT).stop_timed_out(start + STOP_LIMIT));
+        assert!(!Phase::Draining.stop_timed_out(start + STOP_LIMIT * 2));
     }
 
     #[test]

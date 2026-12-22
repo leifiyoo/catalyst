@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.catalyst.analytics.CatalystAnalyticsPlugin;
 import dev.catalyst.analytics.collector.TpsCollectorTest;
+import dev.catalyst.analytics.listener.ClientBrandListener;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.IOException;
@@ -26,12 +27,17 @@ public class AnalyticsDataTest {
         }
         trackingPrecedence(config);
         TpsCollectorTest.run();
+        intervalsAndBrands();
+        historyShrinksDuringSnapshot();
 
         Path root = Files.createTempDirectory("catalyst-analytics-");
         try {
             snapshotCountryAndMspt(root, config);
             retrySnapshot(root, config);
             readDuringSaves(root, config);
+            damagedFileIsKept(root, config);
+            sessionsAcrossRestart(root, config);
+            addressesExpire(root, config);
         } finally {
             try (var paths = Files.walk(root)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -140,6 +146,108 @@ public class AnalyticsDataTest {
         data.saveAll();
         expect(player(readSnapshot(snapshot)).get("chatMessages").getAsInt() == 50,
                 "The final snapshot should include every event.");
+    }
+
+    private static void damagedFileIsKept(Path root, YamlConfiguration config) throws IOException {
+        Path folder = Files.createDirectories(root.resolve("damaged"));
+        // What a server killed in the middle of the old in-place write left behind.
+        for (String content : new String[]{"", "{\"test-player\": {\"name\": \"Te"}) {
+            Files.writeString(folder.resolve("players.json"), content);
+            DataManager data = manager(folder, config);
+            data.loadAll();
+            data.saveAll();
+            expect(Files.readString(folder.resolve("players.json.corrupt")).equals(content),
+                    "An unreadable file should be kept before it is replaced.");
+        }
+
+        DataManager data = manager(folder, config);
+        data.recordJoin("test-player", "Test");
+        data.saveAll();
+        Path players = folder.resolve("players.json");
+        String saved = Files.readString(players);
+        Files.delete(folder.resolve("mspt_history.json"));
+        Files.createDirectories(folder.resolve("mspt_history.json/blocker"));
+        data.recordChat("test-player");
+        data.saveAll();
+        Files.delete(folder.resolve("mspt_history.json/blocker"));
+        Files.delete(folder.resolve("mspt_history.json"));
+        expect(!Files.readString(players).equals(saved), "Files before a failed one should still be saved.");
+        try (var files = Files.list(folder)) {
+            expect(files.noneMatch(path -> path.toString().endsWith(".tmp")), "Failed saves should clean up.");
+        }
+    }
+
+    private static void sessionsAcrossRestart(Path root, YamlConfiguration config) throws IOException {
+        Path folder = root.resolve("sessions");
+        long minute = 60_000_000_000L;
+        DataManager data = manager(folder, config);
+        data.recordJoin("test-player", "Test");
+        DataManager.PlayerData player = data.getPlayer("test-player");
+        String joined = player.lastJoin;
+        player.countedAt -= minute;
+        data.updateOnlinePlaytimes();
+        data.updateOnlinePlaytimes();
+        expect(player.totalPlayTimeSeconds == 60, "Playtime should be counted once.");
+        expect(player.lastJoin.equals(joined), "Counting playtime should not change the join time.");
+
+        player.countedAt -= minute;
+        data.close();
+        JsonObject stopped = player(readSnapshot(folder.resolve("analytics.json")));
+        expect(!stopped.get("online").getAsBoolean(), "Nobody is online after the server stopped.");
+        expect(stopped.get("totalPlayTimeSeconds").getAsLong() == 120, "Stopping should count the open session.");
+        data.recordLeave("test-player");
+        expect(player.totalPlayTimeSeconds == 120, "A second leave should not count again.");
+
+        DataManager reloaded = manager(folder, config);
+        reloaded.loadAll();
+        reloaded.resumeSession("test-player", "Test");
+        player = reloaded.getPlayer("test-player");
+        expect(player.online && player.joinCount == 1, "A reload should not count as a join.");
+
+        config.set("tracking.track-playtime", false);
+        player.countedAt -= minute;
+        reloaded.updateOnlinePlaytimes();
+        config.set("tracking.track-playtime", null);
+        expect(player.totalPlayTimeSeconds == 120, "Disabled playtime tracking should count nothing.");
+    }
+
+    private static void addressesExpire(Path root, YamlConfiguration config) {
+        DataManager data = manager(root.resolve("addresses"), config);
+        DataManager.GeoData fresh = new DataManager.GeoData();
+        fresh.cachedAt = java.time.Instant.now().getEpochSecond();
+        data.cacheGeo("192.0.2.1", fresh);
+        data.cacheGeo("192.0.2.2", new DataManager.GeoData());
+        config.set("tracking.track-geolocation", true);
+        data.cleanupOldData();
+        expect(data.getCachedGeo("192.0.2.1") != null && data.getCachedGeo("192.0.2.2") == null,
+                "Only expired addresses should be removed.");
+        config.set("tracking.track-geolocation", false);
+        data.cleanupOldData();
+        expect(data.getCachedGeo("192.0.2.1") == null, "Disabling geolocation should remove stored addresses.");
+    }
+
+    private static void intervalsAndBrands() {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("zero", 0);
+        config.set("negative", -5);
+        expect(CatalystAnalyticsPlugin.intervalTicks(config, "zero", 30) == 20, "Zero should mean one second.");
+        expect(CatalystAnalyticsPlugin.intervalTicks(config, "negative", 30) == 20, "Negative should mean one second.");
+        expect(CatalystAnalyticsPlugin.intervalTicks(config, "missing", 30) == 600, "The default should apply.");
+        expect(ClientBrandListener.normalizeBrand("fabric,x").equals("Fabric"), "Known brands should be normalized.");
+        expect(ClientBrandListener.normalizeBrand("a\nb" + "c".repeat(100)).equals("ab" + "c".repeat(62)),
+                "Unknown brands should be short and printable.");
+    }
+
+    private static void historyShrinksDuringSnapshot() {
+        // Another thread trims the history right after its size was read.
+        var history = new java.util.concurrent.CopyOnWriteArrayList<DataManager.TimestampedValue>() {
+            @Override
+            public int size() {
+                return super.size() + 1;
+            }
+        };
+        history.add(new DataManager.TimestampedValue("now", 20));
+        expect(DataManager.latest(history, 100).size() == 1, "A shrinking history should not fail the save.");
     }
 
     private static DataManager manager(Path folder, YamlConfiguration config) {

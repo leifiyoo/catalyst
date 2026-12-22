@@ -114,7 +114,7 @@ impl Render for Desktop {
                                 .child(
                                     typography(TypeRole::Body)
                                         .text_color(p.muted)
-                                        .child("Running servers are saving their worlds."),
+                                        .child(self.closing_status(cx)),
                                 ),
                         ),
                 )

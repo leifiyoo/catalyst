@@ -171,6 +171,16 @@ pub(crate) fn file_name_is_safe(name: &str) -> bool {
         })
 }
 
+/// Reports a problem that nobody is waiting for. A terminal is skipped, because the text would
+/// land in the middle of the terminal app, and a closed stderr must not panic like `eprintln!`.
+pub fn warn(message: &str) {
+    use std::io::{IsTerminal, Write};
+    let mut stderr = std::io::stderr();
+    if !stderr.is_terminal() {
+        let _ = writeln!(stderr, "{message}");
+    }
+}
+
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
@@ -225,6 +235,8 @@ pub fn download_response(
         size.is_none_or(|size| size == written),
         "The download ended before it was complete"
     );
+    // Renaming first could leave an empty file behind after a power cut.
+    file.as_file().sync_all()?;
     file.persist(dest).map_err(|error| error.error)?;
     Ok(())
 }

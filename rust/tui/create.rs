@@ -47,13 +47,15 @@ enum Field {
 }
 
 impl Create {
-    pub fn new(system: &Value) -> Self {
+    /// Counts on from the previous form, so its late version list can't land in this one.
+    pub fn new(system: &Value, previous: &Self) -> Self {
         let max_ram = system["maxRamMB"].as_u64().unwrap_or(4096).max(512);
         Self {
             name: Input::default(),
             ram: Input::new(max_ram.min(2048).to_string()),
             analytics: true,
             max_ram,
+            generation: previous.generation,
             ..Self::default()
         }
     }

@@ -35,14 +35,22 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let mut row = String::new();
         for word in paragraph.split_whitespace() {
             let mut word = word.to_owned();
-            while word.chars().count() > width {
+            while ui::width(&word) > width {
                 if !row.is_empty() {
                     rows.push(std::mem::take(&mut row));
                 }
-                rows.push(word.chars().take(width).collect());
-                word = word.chars().skip(width).collect();
+                let mut used = 0;
+                let cut = word
+                    .char_indices()
+                    .find(|(_, ch)| {
+                        used += ui::char_width(*ch);
+                        used > width
+                    })
+                    .map_or(word.len(), |(byte, _)| byte);
+                let rest = word.split_off(cut);
+                rows.push(std::mem::replace(&mut word, rest));
             }
-            if row.chars().count() + word.chars().count() + usize::from(!row.is_empty()) > width {
+            if ui::width(&row) + ui::width(&word) + usize::from(!row.is_empty()) > width {
                 rows.push(std::mem::take(&mut row));
             }
             if !row.is_empty() {
@@ -55,8 +63,53 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// What a proposal really does. Its label is written by the model and may leave things out.
+fn review(action: &Value, server: &str) -> String {
+    let shown = |key: &str| {
+        ui::text(action, key)
+            .replace("\r\n", "\n")
+            .replace('\t', "    ")
+            .chars()
+            .map(|ch| match ch {
+                '\n' => ch,
+                ch if ch.is_control() => char::REPLACEMENT_CHARACTER,
+                ch => ch,
+            })
+            .collect::<String>()
+    };
+    let (change, value) = match action["kind"].as_str() {
+        Some("writeServerFile") => {
+            let content = ui::text(action, "content");
+            (
+                format!(
+                    "Replace all of {} with these {} lines ({} bytes)",
+                    shown("relativePath"),
+                    content.lines().count(),
+                    content.len()
+                ),
+                shown("content"),
+            )
+        }
+        Some("setServerProperty") => (
+            format!("Set {} in server.properties to", shown("key")),
+            shown("value"),
+        ),
+        Some("sendServerCommand") => ("Send this console command".into(), shown("command")),
+        _ => return shown("label"),
+    };
+    format!("{}\n\n{change} on {server}:\n\n{value}", shown("label"))
+}
+
 impl Tui {
-    pub fn assistant_enter(&mut self) {
+    pub fn assistant_enter(&mut self, server: Option<String>) {
+        if self.chat.server != server {
+            // Proposals act on the server they were made for, not on the one shown now.
+            for message in &mut self.chat.messages {
+                message.actions.clear();
+            }
+            self.chat.selected = 0;
+            self.chat.server = server;
+        }
         self.run("getAiAssistantSettings", json!([]), |t, r| {
             if let Ok(settings) = r {
                 t.chat.enabled = settings["enabled"].as_bool();
@@ -92,21 +145,36 @@ impl Tui {
                 let Some(action) = actions.get(self.chat.selected).cloned() else {
                     return self.fail("No proposed action selected");
                 };
+                let id = ui::text(&action, "serverId");
+                let server = self
+                    .record(&id)
+                    .map(|record| ui::text(record, "name"))
+                    .unwrap_or(id);
                 self.modal = Some(Modal::confirm(
                     "Apply change",
-                    ui::text(&action, "label"),
+                    review(&action, &server),
                     move |t| {
-                        t.run("applyAiAssistantAction", json!([action]), |t, r| match r {
-                            Ok(v) => t.chat.messages.push(Message {
-                                user: false,
-                                text: ui::text(&v, "message"),
-                                actions: v["undoAction"]
-                                    .as_object()
-                                    .map(|_| vec![v["undoAction"].clone()])
-                                    .unwrap_or_default(),
-                            }),
-                            Err(error) => t.fail(error),
-                        });
+                        let server = t.chat.server.clone();
+                        t.run(
+                            "applyAiAssistantAction",
+                            json!([action]),
+                            move |t, r| match r {
+                                Ok(v) => {
+                                    let undo =
+                                        v["undoAction"].is_object() && t.chat.server == server;
+                                    t.chat.selected = 0;
+                                    t.chat.messages.push(Message {
+                                        user: false,
+                                        text: ui::text(&v, "message"),
+                                        actions: undo
+                                            .then(|| v["undoAction"].clone())
+                                            .into_iter()
+                                            .collect(),
+                                    });
+                                }
+                                Err(error) => t.fail(error),
+                            },
+                        );
                     },
                 ));
             }
@@ -143,16 +211,22 @@ impl Tui {
                             .replace('_', "-")
                     );
                 }
+                let server = self.chat.server.clone();
                 self.run(
                     "sendAiAssistantMessage",
                     json!([{"messages": history, "context": context}]),
-                    |t, r| {
+                    move |t, r| {
                         t.chat.sending = false;
+                        t.chat.selected = 0;
                         match r {
                             Ok(v) => t.chat.messages.push(Message {
                                 user: false,
                                 text: ui::text(&v, "reply"),
-                                actions: v["actions"].as_array().cloned().unwrap_or_default(),
+                                actions: v["actions"]
+                                    .as_array()
+                                    .filter(|_| t.chat.server == server)
+                                    .cloned()
+                                    .unwrap_or_default(),
                             }),
                             Err(error) => t.chat.messages.push(Message {
                                 user: false,
@@ -174,7 +248,7 @@ impl Tui {
             let n = self.actions_of_last().len() as u16;
             Layout::vertical([
                 Constraint::Fill(1),
-                Constraint::Length(if n > 0 { n + 2 } else { 0 }),
+                Constraint::Length(if n > 0 { n + 4 } else { 0 }),
                 Constraint::Length(3),
             ])
             .areas(area)

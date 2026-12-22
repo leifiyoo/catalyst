@@ -37,7 +37,7 @@ impl Tui {
                 }
             }
             KeyCode::Char('n') => {
-                self.create = Create::new(&self.system);
+                self.create = Create::new(&self.system, &self.create);
                 self.create_enter();
                 self.view = View::Create;
             }
@@ -69,8 +69,7 @@ impl Tui {
                 }
             }
             KeyCode::Char('a') => {
-                self.chat.server = None;
-                self.assistant_enter();
+                self.assistant_enter(None);
                 self.view = View::Assistant;
             }
             KeyCode::Char('p') => {

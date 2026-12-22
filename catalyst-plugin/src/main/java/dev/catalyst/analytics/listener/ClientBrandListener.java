@@ -17,6 +17,8 @@ import java.nio.charset.StandardCharsets;
  */
 public class ClientBrandListener implements Listener, PluginMessageListener {
 
+    private static final int MAX_BRAND_LENGTH = 64;
+
     private final CatalystAnalyticsPlugin plugin;
 
     public ClientBrandListener(CatalystAnalyticsPlugin plugin) {
@@ -38,7 +40,7 @@ public class ClientBrandListener implements Listener, PluginMessageListener {
                 plugin.getDataManager().setPlayerClientBrand(uuid, normalized);
 
                 // Try to detect OS from brand string if possible
-                String os = detectOsFromBrand(brand);
+                String os = plugin.isTrackingEnabled("track-os", "stats.client-os") ? detectOsFromBrand(brand) : null;
                 if (os != null) {
                     plugin.getDataManager().setPlayerOs(uuid, os);
                 }
@@ -97,7 +99,7 @@ public class ClientBrandListener implements Listener, PluginMessageListener {
     /**
      * Normalize brand strings to friendly, consistent names.
      */
-    private String normalizeBrand(String brand) {
+    public static String normalizeBrand(String brand) {
         if (brand == null) return "Unknown";
         String lower = brand.toLowerCase().trim();
 
@@ -113,8 +115,9 @@ public class ClientBrandListener implements Listener, PluginMessageListener {
         if (lower.contains("sodium")) return "Sodium";
         if (lower.equals("vanilla") || lower.equals("minecraft") || lower.equals("brand")) return "Vanilla";
 
-        // Return original if no match
-        return brand;
+        // The client picks this text freely, so keep it short and printable.
+        String printable = brand.replaceAll("\\p{Cntrl}", "").trim();
+        return printable.substring(0, Math.min(printable.length(), MAX_BRAND_LENGTH));
     }
 
     /**

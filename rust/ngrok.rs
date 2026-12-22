@@ -155,13 +155,10 @@ fn censored(token: &str) -> String {
 }
 
 fn censored_config(app: &App) -> Option<String> {
-    let mut paths = vec![config(app), app.root.join("ngrok/ngrok.yml")];
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        paths.push(PathBuf::from(home).join(".ngrok2/ngrok.yml"));
-    }
-    paths
-        .into_iter()
-        .find_map(|path| Some(censored(parse_token(&fs::read_to_string(path).ok()?)?)))
+    // Only the file tunnels are started with: a token from anywhere else would look
+    // configured while sharing fails, and could not be removed here.
+    let contents = fs::read_to_string(config(app)).ok()?;
+    parse_token(&contents).map(censored)
 }
 
 fn has_token(app: &App) -> bool {
@@ -180,6 +177,12 @@ fn configure_at(app: &App, token: &str, path: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .output()?;
     if result.status.success() {
+        // ngrok keeps the mode of a file Catalyst created, which others may be able to read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&result.stderr);
@@ -500,7 +503,11 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
         }
         "removeNgrokAuthtoken" => {
             let _guard = app.ngrok.configuration.lock().unwrap();
-            flag(fs::remove_file(config(app)).map_err(Into::into), "success")
+            let removed = match fs::remove_file(config(app)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            };
+            flag(removed, "success")
         }
         _ => bail!("Unknown ngrok command: {action}"),
     };
@@ -558,6 +565,35 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(launches, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn shows_and_removes_only_the_token_that_tunnels_use() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let path = config(&app);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(
+            temp.path().join("ngrok/ngrok.yml"),
+            "authtoken: unused_value_7654321",
+        )?;
+        assert_eq!(
+            call(&app, "getNgrokAuthtokenCensored", &json!([]))?,
+            Value::Null
+        );
+        fs::write(&path, "authtoken: sensitive_value_1234567")?;
+        assert_eq!(
+            call(&app, "getNgrokAuthtokenCensored", &json!([]))?,
+            "****_****_****_1234567"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                call(&app, "removeNgrokAuthtoken", &json!([]))?["success"],
+                true
+            );
+            assert!(!path.exists());
+        }
         Ok(())
     }
 

@@ -105,6 +105,13 @@ impl Overview {
 
     /// Writes the new `server-port` into server.properties and starts the server.
     fn move_port(&mut self, port: u16, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        // Otherwise Start stays clickable and can launch the server on the old port.
+        self.working = true;
+        self.message = None;
+        cx.notify();
         let id = self.id.clone();
         run(
             self.service.clone(),
@@ -117,6 +124,7 @@ impl Overview {
                     Ok(Value::Array(lines)) => lines,
                     Ok(_) => Vec::new(),
                     Err(error) => {
+                        this.working = false;
                         this.message = Some((true, error));
                         cx.notify();
                         return;
@@ -136,13 +144,16 @@ impl Overview {
                     json!([id, lines]),
                     window,
                     cx,
-                    |this, result, window, cx| match result {
-                        Ok(_) => {
-                            this.mutate("startServerWithSharing", json!([this.id]), window, cx)
-                        }
-                        Err(error) => {
-                            this.message = Some((true, error));
-                            cx.notify();
+                    |this, result, window, cx| {
+                        this.working = false;
+                        match result {
+                            Ok(_) => {
+                                this.mutate("startServerWithSharing", json!([this.id]), window, cx)
+                            }
+                            Err(error) => {
+                                this.message = Some((true, error));
+                                cx.notify();
+                            }
                         }
                     },
                 );

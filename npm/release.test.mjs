@@ -52,6 +52,8 @@ for (const platform of ["win32", "linux"]) {
     vm.runInNewContext(fs.readFileSync(launcher, "utf8"), { process, require });
     for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) process.emit(signal);
     assert.deepEqual(signals, platform === "win32" ? [] : ["SIGHUP", "SIGINT", "SIGTERM"]);
+    // Node ends the launcher on Ctrl-Break unless it listens, while the app is still saving.
+    if (platform === "win32") assert.equal(process.listenerCount("SIGBREAK"), 1);
     process.exit = (code) => assert.equal(code, 7);
     child.emit("exit", 7, null);
   });
@@ -128,6 +130,10 @@ test("installer probes the staged binary before replacing an install", {
     fs.writeFileSync(path.join(root, "SHA256SUMS"), `${hash}  ${archive}\n`);
     return spawnSync("sh", [fs.realpathSync(installer)], { env, encoding: "utf8" });
   }
+  const interrupted = runInstaller('kill -TERM "$PPID"; sleep 1');
+  assert.equal(interrupted.status, 143, interrupted.stderr);
+  assert.deepEqual(fs.readdirSync(installDir), ["catalyst"]);
+  assert.equal(fs.readFileSync(installed, "utf8"), "previous install");
   const failed = runInstaller("exit 126");
   assert.equal(failed.status, 1, failed.stderr);
   assert.match(failed.stderr, /Catalyst could not run/);

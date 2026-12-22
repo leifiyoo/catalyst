@@ -25,7 +25,7 @@ use ratatui::crossterm::{
 use std::{
     fs,
     io::{IsTerminal, Write},
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{self, AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     sync::{
         Arc, Once,
@@ -36,6 +36,8 @@ use std::{
 };
 
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+/// A stalled download must not keep a quitting Catalyst open forever.
+const WRITE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// Windows ends a process as soon as its handler for a closing console returns, so this
 /// one holds on until the servers are stopped.
@@ -93,6 +95,18 @@ fn finish_shutdown(stopped: &Once, grace: Duration, shutdown: impl FnOnce()) {
     thread::sleep(grace);
 }
 
+/// Ratatui's panic hook restores the terminal for a panic on any thread. The interface goes
+/// on running when a background job panics, so only its own panics may do that.
+fn limit_panic_hook_to_this_thread() {
+    let interface = thread::current().id();
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == interface {
+            hook(info);
+        }
+    }));
+}
+
 fn with_shutdown<T>(work: impl FnOnce() -> T, shutdown: impl FnOnce()) -> T {
     let result = catch_unwind(AssertUnwindSafe(work));
     shutdown();
@@ -146,11 +160,20 @@ fn run() -> Result<()> {
     lock.try_lock().context("Catalyst is already using this data folder. Close the other Catalyst or choose another folder with --data-dir.")?;
     let interrupted = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(Once::new());
+    let writes = Arc::new(app::Writes::default());
+    let shut_down = {
+        let (app, writes) = (app.clone(), writes.clone());
+        move || {
+            app.shutdown();
+            writes.wait(WRITE_LIMIT);
+        }
+    };
     let terminate = {
-        let (app, interrupted, stopped) = (app.clone(), interrupted.clone(), stopped.clone());
+        let (shut_down, interrupted, stopped) =
+            (shut_down.clone(), interrupted.clone(), stopped.clone());
         move || {
             interrupted.store(true, Ordering::Relaxed);
-            finish_shutdown(&stopped, EXIT_GRACE, || app.shutdown());
+            finish_shutdown(&stopped, EXIT_GRACE, &shut_down);
             drop(TerminalModes);
             std::process::exit(0);
         }
@@ -164,20 +187,27 @@ fn run() -> Result<()> {
         || {
             let _modes = TerminalModes;
             let mut terminal = ratatui::try_init()?;
+            limit_panic_hook_to_this_thread();
             execute!(std::io::stdout(), EnableMouseCapture)?;
             if let Err(error) = execute!(std::io::stdout(), EnableBracketedPaste)
                 && error.kind() != std::io::ErrorKind::Unsupported
             {
                 return Err(error.into());
             }
-            app::run(app.clone(), &mut terminal, &interrupted)
+            app::run(app.clone(), &mut terminal, &interrupted, writes.clone())
         },
         || {
             if app.running_count() > 0 {
                 // The terminal may already be gone; a failed write must not skip the shutdown.
-                let _ = writeln!(std::io::stdout(), "Stopping servers and saving worlds…");
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Stopping servers and saving worlds. Large worlds can take a few minutes, so keep this terminal open…"
+                );
             }
-            stopped.call_once(|| app.shutdown());
+            if writes.active() > 0 {
+                let _ = writeln!(std::io::stdout(), "Finishing file changes…");
+            }
+            stopped.call_once(&shut_down);
         },
     )
 }

@@ -19,8 +19,7 @@ public class TpsCollector {
     }
 
     public void start() {
-        int intervalSeconds = plugin.getConfig().getInt("collection.tps-interval", 60);
-        long intervalTicks = intervalSeconds * 20L;
+        long intervalTicks = CatalystAnalyticsPlugin.intervalTicks(plugin.getConfig(), "collection.tps-interval", 60);
 
         // Initialize baseline
         lastPollTime = System.nanoTime();

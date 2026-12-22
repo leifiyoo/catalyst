@@ -19,9 +19,10 @@ use ratatui::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -36,6 +37,81 @@ type TestJob = (
     Value,
     Box<dyn FnOnce(&mut Tui, Result<Value, String>) + Send>,
 );
+
+/// How long quitting lets a list finish its read, change and write steps.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// Counts the jobs that are changing files, so that quitting never cuts one off halfway.
+#[derive(Default)]
+pub struct Writes {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+struct Write(Arc<Writes>);
+
+impl Writes {
+    fn begin(self: &Arc<Self>) -> Write {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Write(self.clone())
+    }
+
+    pub fn active(&self) -> usize {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn wait(&self, limit: Duration) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .idle
+            .wait_timeout_while(active, limit, |active| *active > 0);
+    }
+}
+
+impl Drop for Write {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.idle.notify_all();
+    }
+}
+
+fn changes_files(action: &str) -> bool {
+    matches!(
+        action,
+        "saveServerProperties"
+            | "saveWhitelist"
+            | "saveBanlist"
+            | "updateServerSettings"
+            | "acceptEula"
+            | "createServerFile"
+            | "writeServerFile"
+            | "deleteServerFile"
+            | "renameServerFile"
+            | "copyServerFile"
+            | "setServerIcon"
+            | "clearServerIcon"
+            | "deleteServer"
+            | "importServer"
+            | "exportServer"
+            | "createBackup"
+            | "deleteBackup"
+            | "restoreBackup"
+            | "installModrinthProject"
+            | "updateModrinthInstall"
+            | "removeModrinthInstall"
+            | "applyAiAssistantAction"
+            | "updateAiAssistantSettings"
+            | "configureNgrokAuthtoken"
+            | "removeNgrokAuthtoken"
+            | "setNgrokEnabled"
+    )
+}
+
+/// A panicking job must still answer, or the list it was loading stays busy forever.
+fn guarded(work: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("Something went wrong inside Catalyst. Try again.".into()))
+}
 
 #[derive(Default, PartialEq, Eq)]
 enum Refresh {
@@ -60,6 +136,8 @@ pub struct Tui {
     rx: Receiver<Job>,
     pub view: View,
     pub modal: Option<Modal>,
+    waiting: VecDeque<Modal>,
+    writes: Arc<Writes>,
     pub quit: bool,
     pub pending: usize,
     pub status: Option<(String, bool, Instant)>,
@@ -102,8 +180,9 @@ pub fn execute(app: &Arc<App>, action: &str, args: &Value) -> Result<Value, Stri
 }
 
 impl Tui {
-    pub fn new(app: Arc<App>) -> Self {
+    pub fn new(app: Arc<App>, writes: Arc<Writes>) -> Self {
         let mut tui = Self::idle(app);
+        tui.writes = writes;
         tui.run("refreshServerStatuses", json!([]), |t, _| t.refresh());
         tui.run("getSystemInfo", json!([]), |t, r| {
             if let Ok(info) = r {
@@ -126,6 +205,8 @@ impl Tui {
             rx,
             view: View::Home,
             modal: None,
+            waiting: VecDeque::new(),
+            writes: Arc::default(),
             quit: false,
             pending: 0,
             status: None,
@@ -161,8 +242,10 @@ impl Tui {
         self.pending += 1;
         let app = self.app.clone();
         let tx = self.tx.clone();
+        let write = changes_files(action).then(|| self.writes.begin());
         thread::spawn(move || {
-            let result = execute(&app, action, &args);
+            let result = guarded(|| execute(&app, action, &args));
+            drop(write);
             let _ = tx.send(Box::new(move |tui: &mut Tui| {
                 tui.pending = tui.pending.saturating_sub(1);
                 done(tui, result);
@@ -175,6 +258,16 @@ impl Tui {
         thread::spawn(move || work(&app));
     }
 
+    /// Opens a dialog that a background job asks for. It waits for an open one, which may
+    /// hold text the user is still typing.
+    pub fn show(&mut self, modal: Modal) {
+        if self.modal.is_some() {
+            self.waiting.push_back(modal);
+        } else {
+            self.modal = Some(modal);
+        }
+    }
+
     pub fn notify(&mut self, message: impl Into<String>) {
         self.status = Some((message.into(), false, Instant::now()));
     }
@@ -183,7 +276,7 @@ impl Tui {
         let message = message.into();
         if message.chars().count() > 40 || message.contains('\n') {
             self.status = Some(("Error".into(), true, Instant::now()));
-            self.modal = Some(Modal::text("Error", message));
+            self.show(Modal::text("Error", message));
         } else {
             self.status = Some((message, true, Instant::now()));
         }
@@ -282,6 +375,9 @@ impl Tui {
     }
 
     fn start_server_now(&mut self, id: String) {
+        if self.quit {
+            return;
+        }
         self.notify("Starting…");
         self.run(
             "startServerWithSharing",
@@ -304,7 +400,7 @@ impl Tui {
 
     pub(crate) fn offer_port(&mut self, id: String, taken: u16) {
         self.status = None;
-        self.modal = Some(Modal::input(
+        self.show(Modal::input(
             format!("Port {taken} is already in use"),
             "Another server or program uses it. Enter a free port; the server starts right after.",
             taken.saturating_add(1).to_string(),
@@ -339,7 +435,10 @@ impl Tui {
                             "saveServerProperties",
                             json!([id.clone(), lines]),
                             move |t, r| {
-                                if t.sid() == id {
+                                if let Some(s) = t.server.as_mut().filter(|s| s.id == id) {
+                                    if r.is_ok() {
+                                        s.port = Some(port);
+                                    }
                                     t.props_enter();
                                 }
                                 match r {
@@ -416,6 +515,8 @@ impl Tui {
         if let Some(modal) = self.modal.take() {
             if let Some(modal) = modal.key(self, key) {
                 self.modal = Some(modal);
+            } else if self.modal.is_none() {
+                self.modal = self.waiting.pop_front();
             }
             return;
         }
@@ -612,12 +713,31 @@ impl Tui {
     }
 }
 
-pub fn run(app: Arc<App>, terminal: &mut DefaultTerminal, interrupted: &AtomicBool) -> Result<()> {
-    let mut tui = Tui::new(app);
-    let exiting = |tui: &Tui| tui.quit || interrupted.load(Ordering::Relaxed);
+pub fn run(
+    app: Arc<App>,
+    terminal: &mut DefaultTerminal,
+    interrupted: &AtomicBool,
+    writes: Arc<Writes>,
+) -> Result<()> {
+    let mut tui = Tui::new(app, writes);
+    let mut quit_since = None;
+    // Saving a list reads it, changes it and writes it, so quitting lets those steps finish.
+    let mut exiting = |tui: &Tui| {
+        interrupted.load(Ordering::Relaxed)
+            || tui.quit
+                && (tui.list_jobs.is_empty()
+                    || quit_since.get_or_insert_with(Instant::now).elapsed() > DRAIN_LIMIT)
+    };
+    let mut drawn: Option<Instant> = None;
     'ui: while !exiting(&tui) {
-        terminal.draw(|frame| tui.draw(frame))?;
+        // Between events and results only fading messages and creation progress change.
+        if tui.view == View::Create || drawn.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            terminal.draw(|frame| tui.draw(frame))?;
+            drawn = Some(Instant::now());
+        }
         if event::poll(Duration::from_millis(80))? {
+            drawn = None;
             loop {
                 if exiting(&tui) {
                     break 'ui;
@@ -638,6 +758,7 @@ pub fn run(app: Arc<App>, terminal: &mut DefaultTerminal, interrupted: &AtomicBo
                 break 'ui;
             }
             job(&mut tui);
+            drawn = None;
         }
         if exiting(&tui) {
             break;
@@ -651,6 +772,40 @@ pub fn run(app: Arc<App>, terminal: &mut DefaultTerminal, interrupted: &AtomicBo
 mod tests {
     use super::*;
     use crate::tests::{complete, tui};
+
+    #[test]
+    fn quitting_waits_for_file_changes_even_when_a_job_panics() {
+        assert!(guarded(|| panic!("broken job")).is_err());
+        assert_eq!(guarded(|| Ok(json!(1))), Ok(json!(1)));
+        let writes = Arc::new(Writes::default());
+        let write = writes.begin();
+        let (release, released) = channel::<()>();
+        let worker = thread::spawn(move || {
+            let _write = write;
+            let _ = released.recv();
+            panic!("broken job");
+        });
+        writes.wait(Duration::from_millis(20));
+        assert_eq!(writes.active(), 1);
+        release.send(()).unwrap();
+        writes.wait(Duration::from_secs(5));
+        assert_eq!(writes.active(), 0);
+        assert!(worker.join().is_err());
+    }
+
+    #[test]
+    fn a_background_error_waits_for_the_open_dialog() {
+        let (_dir, mut tui) = tui();
+        tui.modal = Some(Modal::input("Name", "", "", |t, name| t.notify(name)));
+        tui.paste("typed");
+        tui.fail("The server could not be started because Java is missing.");
+        tui.paste(" text");
+        tui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(tui.status.as_ref().unwrap().0, "typed text");
+        assert!(matches!(tui.modal, Some(Modal::Text { .. })));
+        tui.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(tui.modal.is_none());
+    }
 
     #[test]
     fn refresh_is_single_flight_and_discards_invalidated_results() {
