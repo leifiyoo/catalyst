@@ -320,9 +320,12 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
-          # The token goes in a one-off header, never into .git/config or a URL.
+          # The token goes in a one-off header, never into .git/config, a URL or the process list.
           basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" push --atomic origin "HEAD:refs/heads/$BRANCH" "refs/tags/v$VERSION"; then
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if ! git push --atomic origin "HEAD:refs/heads/$BRANCH" "refs/tags/v$VERSION"; then
             echo "::error::Couldn't push the release commit. If $BRANCH is protected, let github-actions[bot] push to it; if it moved while this ran, run the workflow again."
             exit 1
           fi
@@ -353,7 +356,10 @@ jobs:
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" push origin ":refs/tags/v$VERSION" || true
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          git push origin ":refs/tags/v$VERSION" || true
           echo "::warning::Publishing failed. Check the release and tag before retrying with bump=current."
 
       - name: Keep the dry run's downloads
