@@ -38,6 +38,8 @@ type TestJob = (
     Box<dyn FnOnce(&mut Tui, Result<Value, String>) + Send>,
 );
 
+const QUIT_TITLE: &str = "Quit Catalyst";
+
 /// How long quitting lets a list finish its read, change and write steps.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -509,6 +511,9 @@ impl Tui {
     }
 
     pub fn request_quit(&mut self) {
+        if matches!(&self.modal, Some(Modal::Confirm { title, .. }) if title == QUIT_TITLE) {
+            return;
+        }
         let running = self.running();
         let dirty = self.server.as_ref().is_some_and(|s| s.files.dirty());
         if dirty || running > 0 {
@@ -521,7 +526,11 @@ impl Tui {
                     "Quitting stops {running} running server(s) and saves their worlds first."
                 ));
             }
-            self.modal = Some(Modal::confirm("Quit Catalyst", messages.join("\n"), |t| {
+            // An open dialog may hold typed text. It comes back when the answer is no.
+            if let Some(open) = self.modal.take() {
+                self.waiting.push_front(open);
+            }
+            self.modal = Some(Modal::confirm(QUIT_TITLE, messages.join("\n"), |t| {
                 t.quit = true
             }));
         } else {

@@ -494,6 +494,23 @@ fn a_late_search_result_does_not_replace_a_newer_page() {
 }
 
 #[test]
+fn declining_to_quit_brings_the_open_dialog_back() {
+    let (_dir, mut tui) = tui();
+    open_editor(&mut tui, "draft");
+    tui.paste("unsaved ");
+    tui.modal = Some(Modal::input("Name", "", "", |t, name| t.notify(name)));
+    tui.paste("typed");
+    ctrl(&mut tui, 'c');
+    ctrl(&mut tui, 'c');
+    assert!(matches!(tui.modal, Some(Modal::Confirm { .. })));
+    key(&mut tui, KeyCode::Esc);
+    assert!(!tui.quit);
+    key(&mut tui, KeyCode::Enter);
+    assert_eq!(tui.status.as_ref().unwrap().0, "typed");
+    assert!(tui.modal.is_none());
+}
+
+#[test]
 fn a_late_answer_does_not_replace_a_newer_one() {
     let (_dir, mut tui) = tui();
     tab(&mut tui, Tab::Files);
