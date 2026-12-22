@@ -35,7 +35,7 @@ pub struct Assistant {
     conversation: ScrollHandle,
     messages: Vec<Message>,
     sending: bool,
-    send_error: bool,
+    send_error: Option<SharedString>,
     review: Option<ActionIndex>,
     review_tray: Option<DialogId>,
     applying: bool,
@@ -168,7 +168,7 @@ impl Assistant {
             conversation: ScrollHandle::new(),
             messages: Vec::new(),
             sending: false,
-            send_error: false,
+            send_error: None,
             review: None,
             review_tray: None,
             applying: false,
@@ -246,7 +246,7 @@ impl Assistant {
             return;
         }
         self.sending = true;
-        self.send_error = false;
+        self.send_error = None;
         let server = self.server.clone();
         self.messages.push(Message {
             user: true,
@@ -299,8 +299,11 @@ impl Assistant {
                             proposals,
                         });
                     }
-                    _ => {
-                        this.send_error = true;
+                    result => {
+                        this.send_error = Some(match result {
+                            Err(message) => format!("Couldn’t get an answer: {message}").into(),
+                            Ok(_) => "Couldn’t get an answer. Try again.".into(),
+                        });
                         if let Some(message) = this.messages.pop()
                             && this.input.read(cx).text().len() == 0
                         {

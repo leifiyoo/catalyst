@@ -318,9 +318,9 @@ impl Render for Assistant {
                                     .accessibility_label("Close Assistant")
                                     .tooltip("Close Assistant")
                                     .size(px(Metrics::NAV_HEIGHT))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close(window, cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.close(window, cx)),
+                                    ),
                             ),
                     )
                     .when(!self.title.is_empty(), |body| {
@@ -352,28 +352,30 @@ impl Render for Assistant {
                                 })),
                         )
                     })
-                    .children(self.messages.iter().enumerate().map(|(i, message)| {
-                        self.message_row(i, message, cx)
-                    }))
-                    .when(self.sending, |body| body.child(muted("Waiting for the assistant", cx))),
+                    .children(
+                        self.messages
+                            .iter()
+                            .enumerate()
+                            .map(|(i, message)| self.message_row(i, message, cx)),
+                    )
+                    .when(self.sending, |body| {
+                        body.child(muted("Waiting for the assistant", cx))
+                    }),
             )
             .when(
                 !self.setup.loading && !self.setup.load_error && !self.setup.saving() && !ready,
                 |body| {
                     body.child(
-                        div()
-                            .flex_none()
-                            .p(px(Metrics::PAGE_INSET))
-                            .child(
-                                capsule("open-assistant-settings")
-                                    .primary()
-                                    .w_full()
-                                    .label("Open Assistant Settings")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_review(window, cx);
-                                        cx.emit(AssistantEvent::Settings);
-                                    })),
-                            ),
+                        div().flex_none().p(px(Metrics::PAGE_INSET)).child(
+                            capsule("open-assistant-settings")
+                                .primary()
+                                .w_full()
+                                .label("Open Assistant Settings")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_review(window, cx);
+                                    cx.emit(AssistantEvent::Settings);
+                                })),
+                        ),
                     )
                 },
             )
@@ -384,11 +386,8 @@ impl Render for Assistant {
                         .px(px(Metrics::PAGE_INSET))
                         .pb(px(Metrics::GRID_GUTTER))
                         .gap(px(Metrics::TITLE_GAP))
-                        .when(self.send_error, |body| {
-                            body.child(failure(
-                                "The assistant couldn’t respond. Check your connection and provider settings, then try again.",
-                                cx,
-                            ))
+                        .when_some(self.send_error.clone(), |body, message| {
+                            body.child(failure(message, cx))
                         })
                         .child(typography(TypeRole::Label).child("Message"))
                         .child(
