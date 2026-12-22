@@ -83,7 +83,9 @@ impl Drop for TerminalModes {
     fn drop(&mut self) {
         let _ = execute!(std::io::stdout(), DisableBracketedPaste);
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
-        ratatui::restore();
+        // `ratatui::restore` prints a failure, and printing to a terminal that was closed
+        // panics. That ended the shutdown before Catalyst could exit.
+        let _ = ratatui::try_restore();
     }
 }
 

@@ -460,6 +460,7 @@ fn delete_server(app: &Arc<App>, id: &str) -> Result<Value> {
             }
             // Remove disk contents after the registry commit, outside its lock.
             drop(_lock);
+            crate::runtime::forget_logs(app, id);
             quarantine.close().context(
                 "Server was removed from the registry, but its files could not be fully deleted",
             )?;
@@ -467,6 +468,7 @@ fn delete_server(app: &Arc<App>, id: &str) -> Result<Value> {
         }
     }
     save(&app.root, &records)?;
+    crate::runtime::forget_logs(app, id);
     Ok(json!({"success": true}))
 }
 
@@ -561,6 +563,14 @@ fn update_settings(app: &App, id: &str, settings: &Value) -> Result<()> {
             match key {
                 "backupConfig" => {
                     ensure!(value.is_object(), "Invalid backup settings");
+                    ensure!(
+                        value.get("intervalHours").is_none_or(|hours| {
+                            hours
+                                .as_f64()
+                                .is_some_and(crate::backups::valid_backup_interval)
+                        }),
+                        "Invalid backup interval"
+                    );
                     merge_json(&mut record[key], value.clone());
                 }
                 "javaPath" if value.as_str() == Some("") => {
@@ -872,6 +882,10 @@ mod tests {
             json!({"backupConfig": {"lastBackupAt": "2026-04-04T00:00:00.000Z"}}),
         )?;
         update_settings(&app, "legacy", &json!({"backupConfig": {"enabled": false}}))?;
+        for hours in [Value::Null, json!(0), json!(-1), json!(1e9), json!("4")] {
+            let settings = json!({"backupConfig": {"intervalHours": hours}});
+            assert!(update_settings(&app, "legacy", &settings).is_err());
+        }
         assert_eq!(
             app.server("legacy")?["backupConfig"],
             json!({

@@ -42,7 +42,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    fn new(path: String, content: &str) -> Self {
+    fn new(path: String, content: &str, read_only: bool) -> Self {
         let mut lines: Vec<Vec<char>> = content
             .split('\n')
             .map(|line| line.chars().collect())
@@ -60,7 +60,7 @@ impl Editor {
             top: 0,
             left: 0,
             breaks,
-            read_only: content.contains('\u{fffd}'),
+            read_only,
             dirty: false,
             quitting: false,
             expected: content.to_owned(),
@@ -136,10 +136,13 @@ impl Editor {
                 self.edited();
             }
             KeyCode::Backspace => {
+                if self.row == 0 && self.col == 0 {
+                    return;
+                }
                 if self.col > 0 {
                     self.col -= 1;
                     self.lines[self.row].remove(self.col);
-                } else if self.row > 0 {
+                } else {
                     let line = self.lines.remove(self.row);
                     self.row -= 1;
                     self.breaks.remove(self.row);
@@ -155,6 +158,8 @@ impl Editor {
                     let next = self.lines.remove(self.row + 1);
                     self.breaks.remove(self.row);
                     self.lines[self.row].extend(next);
+                } else {
+                    return;
                 }
                 self.edited();
             }
@@ -245,7 +250,7 @@ impl Tui {
             .as_ref()
             .map(|s| s.files.path.clone())
             .unwrap_or_default();
-        self.run(
+        self.load(
             "listServerFiles",
             json!([id.clone(), path.clone()]),
             move |t, r| {
@@ -289,7 +294,10 @@ impl Tui {
             s.files.opening = false;
             match r {
                 Ok(value) => match value["content"].as_str() {
-                    Some(content) => s.files.editor = Some(Editor::new(path, content)),
+                    Some(content) => {
+                        let lossy = value["lossy"].as_bool() == Some(true);
+                        s.files.editor = Some(Editor::new(path, content, lossy));
+                    }
                     None => t.fail("Could not read the file contents."),
                 },
                 Err(error) => t.fail(error),
@@ -385,7 +393,8 @@ impl Tui {
         };
         let files = &mut server.files;
         if files.opening {
-            return true;
+            // A file on a hanging drive may never open, so the way out stays usable.
+            return !matches!(key.code, KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab);
         }
         if let Some(editor) = files.editor.as_mut() {
             match key.code {

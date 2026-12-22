@@ -9,6 +9,9 @@ const RELEASES: &str = "https://github.com/leifiyoo/catalyst/releases";
 const FEED: &str = "https://github.com/leifiyoo/catalyst/releases/latest/download/latest.json";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const UPDATE_AVAILABLE: i32 = 10;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// The installer is small, but a slow connection may still need a while.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub(super) struct Updates {
@@ -18,10 +21,11 @@ pub(super) struct Updates {
 impl Updates {
     pub(super) fn check(&self, http: &reqwest::blocking::Client) -> Result<Value> {
         if let Some(helper) = bach_helper() {
-            let output = util::command(helper)
-                .args(["--check-update", "--json"])
-                .output()
-                .context("Couldn't start Bach's update check")?;
+            let output = util::output(
+                util::command(helper).args(["--check-update", "--json"]),
+                CHECK_TIMEOUT,
+            )
+            .context("Couldn't run Bach's update check")?;
             return installed_metadata(output.status.code(), &output.stdout);
         }
         // Portable copies and older installers can still find the published setup file.
@@ -36,14 +40,12 @@ impl Updates {
 
     pub(super) fn queue(&self) -> Result<Value> {
         let helper = bach_helper().context("Install Catalyst with Bach to update from the app")?;
-        let status = util::command(&helper)
-            .arg("--download-update")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("Couldn't start Bach's update download")?;
-        match status.code() {
+        let output = util::output(
+            util::command(&helper).arg("--download-update"),
+            DOWNLOAD_TIMEOUT,
+        )
+        .context("Couldn't run Bach's update download")?;
+        match output.status.code() {
             Some(UPDATE_AVAILABLE) => {
                 *self.queued.lock().unwrap_or_else(|e| e.into_inner()) = Some(helper);
                 Ok(json!({ "ready": true }))

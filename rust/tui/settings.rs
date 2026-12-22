@@ -104,10 +104,13 @@ impl Tui {
                 ));
             }
             Row::Memory => {
-                let max = self.system["maxRamMB"].as_u64().unwrap_or(0);
+                let range = match self.system["maxRamMB"].as_u64() {
+                    Some(max) => format!("512 to {max} MB"),
+                    None => "At least 512 MB".into(),
+                };
                 self.modal = Some(Modal::input(
                     "Memory in MB",
-                    format!("512 to {max} MB. Restart the server to apply."),
+                    format!("{range}. Restart the server to apply."),
                     record["ramMB"].as_f64().unwrap_or(2048.0).to_string(),
                     |t, text| match text.parse::<u64>() {
                         Ok(ram) => {

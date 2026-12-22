@@ -7,7 +7,15 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, fmt::Write, fs, io::ErrorKind, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    fmt::Write,
+    fs,
+    io::{ErrorKind, Read},
+    net::IpAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 const SETTINGS: &str = "ai_assistant_settings.json";
 /// What the assistant knows about Catalyst itself, so it can point people around.
@@ -22,6 +30,7 @@ and Settings (name, icon, memory, Java, automatic backups, export, delete). \
 Most plugin changes need a server restart or the plugin's reload command. Players connect with the address shown on Overview; \
 friends outside the home network need a tunnel (Settings > Connectivity) or port forwarding.";
 const MAX_MESSAGES: usize = 16;
+const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 80;
 const MAX_LOG_BYTES: usize = 24 * 1024;
 const ACTION_PROPERTIES: &[&str] = &[
@@ -228,6 +237,31 @@ fn http_url(value: &str) -> Option<Url> {
     Url::parse(value)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// Whether a provider runs on this computer or in the local network, where plain HTTP is common.
+fn is_local(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let [first, second, ..] = ip.octets();
+            // 100.64.0.0/10 is what Tailscale and similar private networks use.
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (first == 100 && (64..128).contains(&second))
+        }
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        Err(_) => {
+            !host.contains('.')
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+        }
+    }
 }
 
 pub(super) fn get_settings(app: &App) -> Value {
@@ -592,6 +626,11 @@ fn request_chat(app: &Arc<App>, request: &Value, settings: &Settings) -> Result<
 fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<String> {
     let key = settings.api_key.as_str();
     let mut url = http_url(&settings.base_url).context("Invalid provider URL.")?;
+    if url.scheme() == "http" && !is_local(&url) {
+        bail!(
+            "Use an https:// address for this provider. Over http:// anyone on the way could read your API key and messages."
+        );
+    }
     let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_fragment(None);
@@ -628,7 +667,12 @@ fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<S
         .send()
         .map_err(reqwest::Error::without_url)?;
     let status = response.status();
-    let body = response.text().map_err(reqwest::Error::without_url)?;
+    let mut body = Vec::new();
+    response
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut body)
+        .context("The provider's answer was cut off.")?;
+    let body = String::from_utf8_lossy(&body);
     let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "error": body }));
     if !status.is_success() {
         let error = payload["error"]
@@ -961,6 +1005,32 @@ mod tests {
         );
         assert_eq!(result["success"], false, "{result}");
         assert!(text(&result, "error").contains("too many steps"));
+        Ok(())
+    }
+
+    #[test]
+    fn plain_http_is_only_for_the_local_network() -> Result<()> {
+        for (url, local) in [
+            ("http://localhost:11434/v1", true),
+            ("http://127.0.0.1:1234", true),
+            ("http://[::1]:1234", true),
+            ("http://192.168.1.20:8080", true),
+            ("http://100.100.1.2", true),
+            ("http://nas:8080", true),
+            ("http://nas.local", true),
+            ("http://api.example.com/v1", false),
+            ("http://8.8.8.8", false),
+            ("http://[2606:4700::1]", false),
+        ] {
+            assert_eq!(is_local(&Url::parse(url)?), local, "{url}");
+        }
+        let root = tempfile::tempdir()?;
+        let app = app_with_server(root.path())?;
+        let settings = json!({"enabled": true, "provider": "custom", "baseUrl": "http://api.example.invalid/v1", "apiKey": "secret"});
+        update_settings(&app, &settings)?;
+        let request = json!({"messages": [{"role": "user", "content": "Hi"}]});
+        let result = chat(&app, &request);
+        assert!(text(&result, "error").contains("https://"), "{result}");
         Ok(())
     }
 

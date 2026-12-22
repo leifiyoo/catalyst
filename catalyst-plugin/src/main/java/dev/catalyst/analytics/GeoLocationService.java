@@ -4,26 +4,32 @@ import com.google.gson.Gson;
 import dev.catalyst.analytics.data.DataManager;
 import org.bukkit.Bukkit;
 
-import java.io.InputStreamReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.logging.Level;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Async IP geolocation service using ip-api.com free tier.
+ * Async IP geolocation service through the endpoint in config.yml.
  * Includes rate limiting and caching.
  */
 public class GeoLocationService {
 
+    /** An answer is about 1 KB. */
+    private static final int MAX_RESPONSE_BYTES = 64 * 1024;
+
     private final CatalystAnalyticsPlugin plugin;
     private final Gson gson = new Gson();
-    private final AtomicInteger requestsThisMinute = new AtomicInteger(0);
-    private volatile long minuteStart = System.currentTimeMillis();
+    private final RateLimiter limiter = new RateLimiter();
+    /** The players waiting for a running lookup, by address. */
+    private final Map<String, Set<String>> waiting = new HashMap<>();
 
     public GeoLocationService(CatalystAnalyticsPlugin plugin) {
         this.plugin = plugin;
@@ -47,46 +53,82 @@ public class GeoLocationService {
             return;
         }
 
+        // Players behind one address share a lookup.
+        synchronized (waiting) {
+            Set<String> players = waiting.get(ipAddress);
+            if (players != null) {
+                players.add(playerUuid);
+                return;
+            }
+            waiting.put(ipAddress, new HashSet<>(Set.of(playerUuid)));
+        }
+
         // Run HTTP request async
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            DataManager.GeoData geo = null;
             try {
-                // Rate limiting
-                long now = System.currentTimeMillis();
-                if (now - minuteStart > 60000) {
-                    minuteStart = now;
-                    requestsThisMinute.set(0);
+                int rateLimit = plugin.getConfig().getInt("geolocation.rate-limit", 30);
+                if (limiter.allow(System.nanoTime(), rateLimit)) {
+                    geo = request(ipAddress);
                 }
-                int rateLimit = plugin.getConfig().getInt("geolocation.rate-limit", 40);
-                if (requestsThisMinute.incrementAndGet() > rateLimit) {
-                    return; // Skip this request to stay within rate limit
-                }
-
-                String apiUrl = plugin.getConfig().getString("geolocation.api-url",
-                        "https://ipapi.co/{ip}/json/");
-                String url = apiUrl.replace("{ip}", ipAddress);
-
-                HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                conn.setRequestProperty("User-Agent", "CatalystAnalytics/1.0");
-
-                if (conn.getResponseCode() == 200) {
-                    try (InputStreamReader reader = new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)) {
-                        DataManager.GeoData geo = gson.fromJson(reader, DataManager.GeoData.class);
-                        if (geo != null && geo.isSuccessful()) {
-                            geo.normalizeProviderFields();
-                            geo.cachedAt = Instant.now().getEpochSecond();
-                            dm.cacheGeo(ipAddress, geo);
-                            dm.setPlayerGeo(playerUuid, geo);
-                        }
-                    }
-                }
-                conn.disconnect();
             } catch (Exception e) {
-                plugin.getLogger().log(Level.FINE, "Geo lookup failed for " + ipAddress, e);
+                // The message may hold the request URL, and with it the player's address.
+                plugin.getLogger().fine("Geo lookup failed: " + e.getClass().getSimpleName());
+            } finally {
+                Set<String> players;
+                synchronized (waiting) {
+                    // Cached first, so that a player who joins right now finds the answer.
+                    if (geo != null) dm.cacheGeo(ipAddress, geo);
+                    players = waiting.remove(ipAddress);
+                }
+                if (geo != null) {
+                    for (String uuid : players) dm.setPlayerGeo(uuid, geo);
+                }
             }
         });
+    }
+
+    private DataManager.GeoData request(String ipAddress) throws IOException {
+        String apiUrl = plugin.getConfig().getString("geolocation.api-url", "https://ipapi.co/{ip}/json/");
+        HttpURLConnection conn = (HttpURLConnection) new URL(apiUrl.replace("{ip}", ipAddress)).openConnection();
+        try {
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("User-Agent", "CatalystAnalytics/1.0");
+            if (conn.getResponseCode() != 200) return null;
+
+            byte[] body;
+            try (InputStream input = conn.getInputStream()) {
+                body = input.readNBytes(MAX_RESPONSE_BYTES);
+            }
+            DataManager.GeoData geo =
+                    gson.fromJson(new String(body, StandardCharsets.UTF_8), DataManager.GeoData.class);
+            if (geo == null || !geo.isSuccessful()) return null;
+            geo.normalizeProviderFields();
+            geo.cachedAt = Instant.now().getEpochSecond();
+            return geo;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /** Allows a number of requests per minute, also when several lookups ask at once. */
+    public static class RateLimiter {
+        private static final long MINUTE = 60_000_000_000L;
+
+        private long started;
+        private int requests;
+
+        public synchronized boolean allow(long now, int limit) {
+            if (requests == 0 || now - started >= MINUTE) {
+                started = now;
+                requests = 0;
+            }
+            if (requests >= limit) return false;
+            requests++;
+            return true;
+        }
     }
 
     private boolean isPublicAddress(String ipAddress) {

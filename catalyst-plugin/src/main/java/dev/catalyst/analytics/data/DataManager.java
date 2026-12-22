@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
@@ -19,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -75,6 +78,8 @@ public class DataManager {
 
     // --- Dirty flag for batched writes ---
     private final AtomicBoolean dirty = new AtomicBoolean(true);
+    /** A digest of each file as it was last written. Only used while saving. */
+    private final Map<String, byte[]> written = new HashMap<>();
 
     public DataManager(CatalystAnalyticsPlugin plugin) {
         this(new File(plugin.getDataFolder(), "data"), plugin::getConfig, plugin.getLogger());
@@ -164,8 +169,13 @@ public class DataManager {
 
     /** Ends open sessions and saves. The server disables plugins without sending quit events. */
     public void close() {
-        players.keySet().forEach(this::recordLeave);
+        endSessions();
         saveAll();
+    }
+
+    /** Counts the open sessions up to now and marks everyone as offline. */
+    public void endSessions() {
+        players.keySet().forEach(this::recordLeave);
     }
 
     /** Adds the time since the last count. The caller holds the player's lock. */
@@ -181,60 +191,66 @@ public class DataManager {
         return seconds > 0;
     }
 
-    public void recordChat(String uuid) {
+    /**
+     * Changes a player under its lock. Events arrive on several threads, and a save reads the
+     * same fields on another one.
+     */
+    private void update(String uuid, Consumer<PlayerData> change) {
         PlayerData pd = players.get(uuid);
         if (pd != null) {
-            // Chat events arrive on several threads at once.
             synchronized (pd) {
-                pd.chatMessages++;
+                change.accept(pd);
             }
         }
-        totalChatMessages.increment();
         dirty.set(true);
+    }
+
+    /** Copies every player, so that a save writes values that belong together. */
+    private Map<String, PlayerData> copyPlayers() {
+        Map<String, PlayerData> copies = new LinkedHashMap<>();
+        players.forEach((uuid, pd) -> {
+            synchronized (pd) {
+                copies.put(uuid, pd.copy());
+            }
+        });
+        return copies;
+    }
+
+    public void recordChat(String uuid) {
+        totalChatMessages.increment();
+        update(uuid, pd -> pd.chatMessages++);
     }
 
     public void recordDeath(String uuid) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) pd.deaths++;
         totalDeaths.increment();
-        dirty.set(true);
+        update(uuid, pd -> pd.deaths++);
     }
 
     public void recordKill(String uuid) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) pd.kills++;
         totalKills.increment();
-        dirty.set(true);
+        update(uuid, pd -> pd.kills++);
     }
 
     public void recordBlockPlaced(String uuid) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) pd.blocksPlaced++;
         totalBlocksPlaced.increment();
-        dirty.set(true);
+        update(uuid, pd -> pd.blocksPlaced++);
     }
 
     public void recordBlockBroken(String uuid) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) pd.blocksBroken++;
         totalBlocksBroken.increment();
-        dirty.set(true);
+        update(uuid, pd -> pd.blocksBroken++);
     }
 
     public void recordCommand(String uuid) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) pd.commandsExecuted++;
         totalCommandsExecuted.increment();
-        dirty.set(true);
+        update(uuid, pd -> pd.commandsExecuted++);
     }
 
     public void setPlayerClientVersion(String uuid, int protocolVersion) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) {
+        update(uuid, pd -> {
             pd.protocolVersion = protocolVersion;
             pd.clientVersion = String.valueOf(protocolVersion);
-            dirty.set(true);
-        }
+        });
     }
 
     /**
@@ -242,37 +258,23 @@ public class DataManager {
      * Preferred over setPlayerClientVersion(int) — avoids unreliable protocol mappings.
      */
     public void setPlayerClientVersionString(String uuid, String version) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) {
-            pd.clientVersion = version;
-            dirty.set(true);
-        }
+        update(uuid, pd -> pd.clientVersion = version);
     }
 
     public void setPlayerClientBrand(String uuid, String brand) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) {
-            pd.clientBrand = brand;
-            dirty.set(true);
-        }
+        update(uuid, pd -> pd.clientBrand = brand);
     }
 
     public void setPlayerOs(String uuid, String os) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) {
-            pd.os = os;
-            dirty.set(true);
-        }
+        update(uuid, pd -> pd.os = os);
     }
 
     public void setPlayerGeo(String uuid, GeoData geo) {
-        PlayerData pd = players.get(uuid);
-        if (pd != null) {
+        update(uuid, pd -> {
             pd.country = geo.country;
             pd.region = geo.regionName;
             pd.city = geo.city;
-            dirty.set(true);
-        }
+        });
     }
 
     // ========== TPS ==========
@@ -324,6 +326,7 @@ public class DataManager {
 
     public void cacheGeo(String ip, GeoData data) {
         geoCache.put(ip, data);
+        dirty.set(true);
     }
 
     public GeoData getCachedGeo(String ip) {
@@ -345,22 +348,6 @@ public class DataManager {
 
     public int getCurrentOnline() {
         return (int) players.values().stream().filter(p -> p.online).count();
-    }
-
-    public double getAveragePlayTimeSeconds() {
-        if (players.isEmpty()) return 0;
-        return players.values().stream()
-                .mapToLong(p -> p.totalPlayTimeSeconds)
-                .average()
-                .orElse(0);
-    }
-
-    public long getNewPlayerCount() {
-        return players.values().stream().filter(p -> p.isNew).count();
-    }
-
-    public long getReturningPlayerCount() {
-        return players.values().stream().filter(p -> !p.isNew && p.joinCount > 1).count();
     }
 
     // ========== Live Playtime Updates ==========
@@ -387,6 +374,7 @@ public class DataManager {
         }
 
         try {
+            Map<String, PlayerData> players = copyPlayers();
             saveJson("players.json", players);
             saveJson("tps_history.json", tpsHistory);
             saveJson("mspt_history.json", msptHistory);
@@ -409,7 +397,7 @@ public class DataManager {
             saveJson("server_stats.json", serverStats);
 
             // Write combined analytics.json for the desktop app.
-            writeCombinedAnalyticsJson();
+            writeCombinedAnalyticsJson(players.values());
         } catch (Exception e) {
             dirty.set(true);
             logger.log(Level.WARNING, "Failed to save analytics data", e);
@@ -427,7 +415,7 @@ public class DataManager {
      * Writes a single combined analytics.json file that the Catalyst desktop app
      * reads directly from the filesystem. No API needed.
      */
-    private void writeCombinedAnalyticsJson() throws IOException {
+    private void writeCombinedAnalyticsJson(Collection<PlayerData> players) throws IOException {
         Map<String, Object> combined = new LinkedHashMap<>();
         FileConfiguration settings = config.get();
         boolean geolocation = CatalystAnalyticsPlugin.isTrackingEnabled(settings, "track-geolocation", "stats.geolocation");
@@ -435,13 +423,14 @@ public class DataManager {
 
         // Overview
         Map<String, Object> overview = new LinkedHashMap<>();
-        overview.put("currentOnline", getCurrentOnline());
+        overview.put("currentOnline", players.stream().filter(pd -> pd.online).count());
         overview.put("peakOnline", peakOnline);
         overview.put("uniquePlayers", uniquePlayers.size());
         overview.put("totalJoins", totalJoins.sum());
-        overview.put("newPlayers", getNewPlayerCount());
-        overview.put("returningPlayers", getReturningPlayerCount());
-        overview.put("averagePlayTimeSeconds", getAveragePlayTimeSeconds());
+        overview.put("newPlayers", players.stream().filter(pd -> pd.isNew).count());
+        overview.put("returningPlayers", players.stream().filter(pd -> !pd.isNew && pd.joinCount > 1).count());
+        overview.put("averagePlayTimeSeconds",
+                players.stream().mapToLong(pd -> pd.totalPlayTimeSeconds).average().orElse(0));
         overview.put("totalChatMessages", totalChatMessages.sum());
         overview.put("totalCommandsExecuted", totalCommandsExecuted.sum());
         overview.put("totalBlocksPlaced", totalBlocksPlaced.sum());
@@ -477,7 +466,7 @@ public class DataManager {
 
         // Players list
         List<Map<String, Object>> playersList = new ArrayList<>();
-        for (PlayerData pd : players.values()) {
+        for (PlayerData pd : players) {
             Map<String, Object> pm = new LinkedHashMap<>();
             pm.put("uuid", pd.uuid);
             pm.put("name", pd.name);
@@ -530,13 +519,13 @@ public class DataManager {
         combined.put("timeline", timelineList);
 
         // Version distribution
-        combined.put("versions", buildAggregation(players.values(), pd -> pd.clientVersion, "version"));
+        combined.put("versions", buildAggregation(players, pd -> pd.clientVersion, "version"));
 
         // Client brand distribution
-        combined.put("clients", buildAggregation(players.values(), pd -> pd.clientBrand, "client"));
+        combined.put("clients", buildAggregation(players, pd -> pd.clientBrand, "client"));
 
         // OS distribution
-        combined.put("operatingSystems", buildAggregation(players.values(), pd -> pd.os, "os"));
+        combined.put("operatingSystems", buildAggregation(players, pd -> pd.os, "os"));
 
         // Tracking config (expose to UI)
         Map<String, Boolean> trackingConfig = new LinkedHashMap<>();
@@ -696,20 +685,34 @@ public class DataManager {
         return geoCache.values().removeIf(geo -> !geolocation || geo.cachedAt <= oldest);
     }
 
-    /** Replaces the file in one step, so a crash or a full disk leaves the previous one intact. */
+    /**
+     * Replaces the file in one step, so a crash or a full disk leaves the previous one intact.
+     * Leaves a file alone that already has this content: one online player changes the playtime
+     * all the time, and that must not rewrite and sync every history as well.
+     */
     private <T> void saveJson(String filename, T data) throws IOException {
         Path file = dataFolder.toPath().resolve(filename);
+        byte[] json = gson.toJson(data).getBytes(StandardCharsets.UTF_8);
+        byte[] digest = digest(json);
+        if (Arrays.equals(digest, written.get(filename)) && Files.isRegularFile(file)) return;
         Path temporary = Files.createTempFile(file.getParent(), filename + "-", ".tmp");
         try {
-            try (FileOutputStream output = new FileOutputStream(temporary.toFile());
-                 Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
-                gson.toJson(data, writer);
-                writer.flush();
+            try (FileOutputStream output = new FileOutputStream(temporary.toFile())) {
+                output.write(json);
                 output.getFD().sync();
             }
             Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            written.put(filename, digest);
         } finally {
             Files.deleteIfExists(temporary);
+        }
+    }
+
+    private static byte[] digest(byte[] content) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(content);
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError("Every Java runtime has SHA-256", e);
         }
     }
 
@@ -736,7 +739,7 @@ public class DataManager {
 
     // ========== Inner Data Classes ==========
 
-    public static class PlayerData {
+    public static class PlayerData implements Cloneable {
         public String uuid;
         public String name;
         public String firstJoin;
@@ -761,6 +764,14 @@ public class DataManager {
         public long blocksPlaced = 0;
         public long blocksBroken = 0;
         public long commandsExecuted = 0;
+
+        PlayerData copy() {
+            try {
+                return (PlayerData) clone();
+            } catch (CloneNotSupportedException e) {
+                throw new AssertionError(e);
+            }
+        }
     }
 
     public static class TimestampedValue {

@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub struct Prefs {
     selected: usize,
-    ngrok_enabled: bool,
+    /// Unknown until loaded, so that a toggle never flips a guess.
+    ngrok_enabled: Option<bool>,
     token: Option<String>,
     ai: Value,
 }
@@ -55,18 +56,16 @@ const PROVIDERS: [(&str, &str); 4] = [
 
 impl Tui {
     pub fn prefs_enter(&mut self) {
-        self.run("isNgrokEnabled", json!([]), |t, r| {
-            if let Ok(v) = r {
-                t.prefs.ngrok_enabled = v.as_bool() == Some(true);
-            }
+        self.load("isNgrokEnabled", json!([]), |t, r| match r {
+            Ok(v) => t.prefs.ngrok_enabled = Some(v.as_bool() == Some(true)),
+            Err(error) => t.fail(error),
         });
-        self.run("getNgrokAuthtokenCensored", json!([]), |t, r| {
+        self.load("getNgrokAuthtokenCensored", json!([]), |t, r| {
             t.prefs.token = r.ok().and_then(|v| v.as_str().map(str::to_owned));
         });
-        self.run("getAiAssistantSettings", json!([]), |t, r| {
-            if let Ok(v) = r {
-                t.prefs.ai = v;
-            }
+        self.load("getAiAssistantSettings", json!([]), |t, r| match r {
+            Ok(v) => t.prefs.ai = v,
+            Err(error) => t.fail(error),
         });
     }
 
@@ -76,6 +75,8 @@ impl Tui {
             json!([patch]),
             |t, r| match r {
                 Ok(v) => {
+                    // An answer that is still on its way was read before this change.
+                    t.forget_load("getAiAssistantSettings");
                     t.prefs.ai = v;
                     t.notify("Saved");
                 }
@@ -97,9 +98,20 @@ impl Tui {
             _ => return,
         }
         let ai = self.prefs.ai.clone();
-        match ROWS[self.prefs.selected] {
+        let row = ROWS[self.prefs.selected];
+        let loaded = match row {
+            Row::NgrokEnabled => self.prefs.ngrok_enabled.is_some(),
+            Row::AiEnabled | Row::AiProvider | Row::AiModel | Row::AiBase | Row::AiKey => {
+                ai.is_object()
+            }
+            _ => true,
+        };
+        if !loaded {
+            return self.notify("Still loading. Try again in a moment.");
+        }
+        match row {
             Row::NgrokEnabled => {
-                let enabled = !self.prefs.ngrok_enabled;
+                let enabled = self.prefs.ngrok_enabled.take() != Some(true);
                 self.run("setNgrokEnabled", json!([enabled]), |t, r| {
                     if let Err(error) = r {
                         t.fail(error);
@@ -219,11 +231,13 @@ impl Tui {
         let [main, about] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(5)]).areas(area);
         let ai = &self.prefs.ai;
-        let flag = |on: bool| {
-            Span::styled(
-                if on { "on" } else { "off" },
-                Style::new().fg(if on { GOOD } else { ui::MUTED }),
-            )
+        let flag = |on: Option<bool>| {
+            let (text, color) = match on {
+                Some(true) => ("on", GOOD),
+                Some(false) => ("off", ui::MUTED),
+                None => ("…", ui::MUTED),
+            };
+            Span::styled(text, Style::new().fg(color))
         };
         let provider = PROVIDERS
             .iter()
@@ -241,7 +255,13 @@ impl Tui {
                         Span::raw(self.prefs.token.clone().unwrap_or_else(|| "not set".into())),
                     ),
                     Row::NgrokRemove => ("Remove ngrok token", Span::styled("", dim())),
-                    Row::AiEnabled => ("AI assistant", flag(ai["enabled"].as_bool() == Some(true))),
+                    Row::AiEnabled => (
+                        "AI assistant",
+                        flag(
+                            ai.is_object()
+                                .then(|| ai["enabled"].as_bool() == Some(true)),
+                        ),
+                    ),
                     Row::AiProvider => ("  Provider", Span::raw(provider.clone())),
                     Row::AiModel => ("  Model", Span::raw(ui::text(ai, "model"))),
                     Row::AiBase => ("  Base URL", Span::raw(ui::text(ai, "baseUrl"))),

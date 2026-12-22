@@ -424,7 +424,18 @@ fn the_editor_scrolls_sideways_and_keeps_untouched_line_breaks() {
 #[test]
 fn a_file_that_is_not_text_cannot_be_overwritten() {
     let (_dir, mut tui) = tui();
-    open_editor(&mut tui, "level\u{fffd}data");
+    let open = |tui: &mut Tui, lossy: bool| {
+        key(tui, KeyCode::Enter);
+        let file = json!({"content": "level\u{fffd}data", "lossy": lossy});
+        complete(tui, "readServerFile", Ok(file));
+    };
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    complete(&mut tui, "listServerFiles", Ok(json!([{"name": "x"}])));
+    open(&mut tui, false);
+    assert!(!screen(&mut tui, 80, 24).contains("read-only"));
+    key(&mut tui, KeyCode::Esc);
+    open(&mut tui, true);
     tui.paste("typed");
     ctrl(&mut tui, 's');
     assert_eq!(pending(&tui), 0);
@@ -491,6 +502,177 @@ fn a_late_search_result_does_not_replace_a_newer_page() {
     complete(&mut tui, "searchModrinth", Ok(page("Third")));
     (late.2)(&mut tui, Ok(page("Second")));
     assert!(screen(&mut tui, 100, 24).contains("Third"));
+}
+
+#[test]
+fn declining_to_quit_brings_the_open_dialog_back() {
+    let (_dir, mut tui) = tui();
+    open_editor(&mut tui, "draft");
+    tui.paste("unsaved ");
+    tui.modal = Some(Modal::input("Name", "", "", |t, name| t.notify(name)));
+    tui.paste("typed");
+    ctrl(&mut tui, 'c');
+    ctrl(&mut tui, 'c');
+    assert!(matches!(tui.modal, Some(Modal::Confirm { .. })));
+    key(&mut tui, KeyCode::Esc);
+    assert!(!tui.quit);
+    key(&mut tui, KeyCode::Enter);
+    assert_eq!(tui.status.as_ref().unwrap().0, "typed");
+    assert!(tui.modal.is_none());
+}
+
+#[test]
+fn deleting_nothing_leaves_a_file_unchanged() {
+    let (_dir, mut tui) = tui();
+    open_editor(&mut tui, "text");
+    key(&mut tui, KeyCode::Backspace);
+    key(&mut tui, KeyCode::End);
+    key(&mut tui, KeyCode::Delete);
+    assert!(!tui.server.as_ref().unwrap().files.dirty());
+    key(&mut tui, KeyCode::Backspace);
+    assert!(tui.server.as_ref().unwrap().files.dirty());
+}
+
+#[test]
+fn a_file_that_never_opens_can_be_left() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    complete(&mut tui, "listServerFiles", Ok(json!([{"name": "x"}])));
+    key(&mut tui, KeyCode::Enter);
+    key(&mut tui, KeyCode::Char('d'));
+    assert!(tui.modal.is_none());
+    key(&mut tui, KeyCode::Esc);
+    assert!(tui.view == View::Home);
+}
+
+#[test]
+fn a_shorter_property_list_keeps_a_row_selected() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Properties);
+    tui.props_enter();
+    let many: Vec<_> = (0..40)
+        .map(|n| json!({"key": format!("extra-{n}"), "value": "text"}))
+        .collect();
+    complete(&mut tui, "getServerProperties", Ok(json!(many)));
+    for _ in 0..10 {
+        key(&mut tui, KeyCode::PageDown);
+    }
+    tui.props_enter();
+    complete(&mut tui, "getServerProperties", Ok(json!([])));
+    key(&mut tui, KeyCode::Enter);
+    assert!(tui.modal.is_some() || pending(&tui) == 1);
+}
+
+#[test]
+fn a_version_picker_waits_for_the_open_dialog() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Content);
+    tui.content_enter();
+    complete(&mut tui, "listModrinthInstalls", Ok(json!([])));
+    let hit = json!({"projectId": "example", "title": "Example"});
+    complete(&mut tui, "searchModrinth", Ok(json!({"hits": [hit]})));
+    key(&mut tui, KeyCode::Enter);
+    key(&mut tui, KeyCode::Char('?'));
+    complete(&mut tui, "listModrinthVersions", Ok(json!([{"id": "v1"}])));
+    assert!(matches!(tui.modal, Some(Modal::Text { .. })));
+    key(&mut tui, KeyCode::Esc);
+    assert!(matches!(tui.modal, Some(Modal::Select { .. })));
+}
+
+#[test]
+fn preferences_do_not_toggle_before_they_are_loaded() {
+    let (_dir, mut tui) = tui();
+    tui.view = View::Prefs;
+    tui.prefs_enter();
+    key(&mut tui, KeyCode::Enter);
+    assert_eq!(pending(&tui), 3);
+    complete(&mut tui, "isNgrokEnabled", Ok(json!(true)));
+    complete(&mut tui, "getNgrokAuthtokenCensored", Ok(Value::Null));
+    let settings = |on: bool| json!({"enabled": on, "provider": "openai"});
+    complete(&mut tui, "getAiAssistantSettings", Ok(settings(false)));
+    key(&mut tui, KeyCode::Enter);
+    let args = complete(&mut tui, "setNgrokEnabled", Ok(json!({})));
+    assert_eq!(args, json!([false]));
+    tui.test_jobs.as_mut().unwrap().clear();
+
+    tui.prefs_enter();
+    let late = tui.test_jobs.as_mut().unwrap().pop_back().unwrap();
+    tui.test_jobs.as_mut().unwrap().clear();
+    for _ in 0..3 {
+        key(&mut tui, KeyCode::Down);
+    }
+    key(&mut tui, KeyCode::Enter);
+    complete(&mut tui, "updateAiAssistantSettings", Ok(settings(true)));
+    (late.2)(&mut tui, Ok(settings(false)));
+    key(&mut tui, KeyCode::Enter);
+    let args = complete(&mut tui, "updateAiAssistantSettings", Ok(settings(false)));
+    assert_eq!(args[0]["enabled"], false);
+}
+
+#[test]
+fn the_assistant_chat_scrolls_and_leaves_errors_out_of_its_history() {
+    let (_dir, mut tui) = tui();
+    tui.view = View::Assistant;
+    let ask = |tui: &mut Tui, text: &str, answer: Result<Value, &str>| {
+        tui.paste(text);
+        key(tui, KeyCode::Enter);
+        complete(tui, "sendAiAssistantMessage", answer)
+    };
+    ask(&mut tui, "first question", Err("No connection"));
+    assert!(screen(&mut tui, 80, 24).contains("No connection"));
+    let args = ask(
+        &mut tui,
+        "second",
+        Ok(json!({"reply": "line\n".repeat(60)})),
+    );
+    let sent = args[0]["messages"].to_string();
+    assert!(sent.contains("first question") && !sent.contains("No connection"));
+    assert!(!screen(&mut tui, 80, 24).contains("first question"));
+    for _ in 0..20 {
+        key(&mut tui, KeyCode::PageUp);
+    }
+    assert!(screen(&mut tui, 80, 24).contains("first question"));
+    for _ in 0..7 {
+        key(&mut tui, KeyCode::PageDown);
+    }
+    assert!(!screen(&mut tui, 80, 24).contains("first question"));
+}
+
+#[test]
+fn a_late_answer_does_not_replace_a_newer_one() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Files);
+    tui.files_enter();
+    tui.files_enter();
+    let late = tui.test_jobs.as_mut().unwrap().pop_front().unwrap();
+    complete(
+        &mut tui,
+        "listServerFiles",
+        Ok(json!([{"name": "new.txt"}])),
+    );
+    (late.2)(&mut tui, Ok(json!([{"name": "old.txt"}])));
+    let shown = screen(&mut tui, 100, 24);
+    assert!(shown.contains("new.txt") && !shown.contains("old.txt"));
+}
+
+#[test]
+fn polling_waits_for_the_previous_answer() {
+    let (_dir, mut tui) = tui();
+    for (polled, jobs) in [
+        (Tab::Overview, 2),
+        (Tab::Console, 1),
+        (Tab::Files, 1),
+        (Tab::Backups, 1),
+    ] {
+        tab(&mut tui, polled);
+        for _ in 0..2 {
+            tui.server.as_mut().unwrap().poll_now();
+            tui.server_tick();
+        }
+        assert_eq!(pending(&tui), jobs, "{polled:?}");
+        tui.test_jobs.as_mut().unwrap().clear();
+    }
 }
 
 #[test]
@@ -581,6 +763,23 @@ fn restore_confirmation_shows_its_keys() {
     );
     key(&mut tui, KeyCode::Char('r'));
     assert!(screen(&mut tui, 80, 24).contains("y yes"));
+}
+
+#[test]
+fn backup_interval_rejects_values_that_would_stop_the_schedule() {
+    let (_dir, mut tui) = tui();
+    tab(&mut tui, Tab::Backups);
+    for (typed, saved) in [("NaN", false), ("inf", false), ("0", false), ("12", true)] {
+        key(&mut tui, KeyCode::Char('a'));
+        key(&mut tui, KeyCode::Down);
+        key(&mut tui, KeyCode::Enter);
+        key(&mut tui, KeyCode::Backspace);
+        tui.paste(typed);
+        key(&mut tui, KeyCode::Enter);
+        assert_eq!(pending(&tui), usize::from(saved), "{typed}");
+    }
+    let args = complete(&mut tui, "updateServerSettings", Ok(json!({})));
+    assert_eq!(args[1]["backupConfig"]["intervalHours"], 12.0);
 }
 
 #[test]

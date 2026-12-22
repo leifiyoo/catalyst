@@ -15,9 +15,12 @@ use std::{
 
 const API: &str = "https://api.modrinth.com/v2/";
 const UA: &str = "Catalyst/1.0 (Modrinth API)";
+/// No plugin or mod comes close to this. A longer file is cut off and fails its digest check.
+const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(300);
-/// One install, update or removal at a time, downloads included.
-static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+/// One install, update or removal per server at a time, downloads included.
+static INSTALL_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
 /// Held only while files are swapped, so listing never waits for a download.
 static COMMIT_LOCK: Mutex<()> = Mutex::new(());
 type Responses = HashMap<Url, (Instant, Arc<Value>)>;
@@ -458,7 +461,7 @@ fn download(app: &App, file: &Value, dest: &Path) -> Result<()> {
     let response = app.http.get(url).send()?.error_for_status()?;
     anyhow::ensure!(allowed(response.url()), "Modrinth downloads must use HTTPS");
     let file = fs::File::create(dest)?;
-    digest.copy(response, &file)?;
+    digest.copy(response.take(MAX_FILE_BYTES), &file)?;
     // The old jar is deleted once this one is in place, so it has to be on disk by then.
     file.sync_all()?;
     Ok(())
@@ -517,10 +520,13 @@ struct Changes<'a> {
 
 impl<'a> Changes<'a> {
     fn new(app: &'a App, server: &'a Path, entries: Vec<Value>) -> Result<Self> {
+        // On the server's volume, so files can be moved into place, but not among its own files.
+        let parent = util::safe_path(server, ".catalyst")?;
+        fs::create_dir_all(&parent)?;
         Ok(Self {
             app,
             server,
-            staging: tempfile::tempdir_in(server)?,
+            staging: tempfile::tempdir_in(parent)?,
             entries,
             files: Vec::new(),
             visiting: HashSet::new(),
@@ -730,6 +736,12 @@ impl<'a> Changes<'a> {
     }
 }
 
+fn install_lock(server: &Path) -> Arc<Mutex<()>> {
+    let mut locks = INSTALL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Arc::clone(locks.entry(server.to_owned()).or_default())
+}
+
 fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
@@ -833,10 +845,11 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
             Ok(Value::Array(entries))
         }
         "installModrinthProject" | "updateModrinthInstall" | "removeModrinthInstall" => {
-            let _guard = lock(&INSTALL_LOCK);
             let update = action == "updateModrinthInstall";
             let result = (|| {
                 let server = app.server_path(util::arg(args, 0)?)?;
+                let installing = install_lock(&server);
+                let _guard = lock(&installing);
                 if action == "removeModrinthInstall" {
                     remove(app, &server, util::arg(args, 1)?)
                 } else {
@@ -945,7 +958,10 @@ mod tests {
         let root = tempfile::tempdir()?;
         let app = App::new(root.path().join("data"))?;
         app.insert_server(json!({"id": "x", "name": "Test", "serverPath": root.path(), "framework": "Paper", "version": "1.21"}))?;
-        let _download = lock(&INSTALL_LOCK);
+        let installing = install_lock(&app.server_path("x")?);
+        let _download = lock(&installing);
+        let other = install_lock(Path::new("another server"));
+        assert!(other.try_lock().is_ok());
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(call(&app, "listModrinthInstalls", &json!(["x", "plugin"])));
@@ -1006,6 +1022,7 @@ mod tests {
             let entry = json!({"projectId": "demo", "projectType": "plugin", "fileName": "demo.jar", "versionId": "v2"});
             let mut changes = Changes::new(&app, root.path(), vec![entry.clone()])?;
             let staged = changes.staging.path().join("staged.jar");
+            assert!(staged.starts_with(root.path().join(".catalyst")));
             fs::write(&staged, b"updated")?;
             changes.files.push(FileChange {
                 target: target.clone(),

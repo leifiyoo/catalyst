@@ -3,6 +3,7 @@ mod analytics;
 mod assets;
 mod block_icon;
 mod catalog;
+mod closing;
 mod console;
 mod dashboard;
 pub mod design;
@@ -164,6 +165,8 @@ struct Desktop {
     hide_addresses: bool,
     ask_close: bool,
     closing: bool,
+    /// The servers that ran when closing began; the closing screen lists them.
+    closing_servers: Vec<String>,
     close_check: bool,
     close_prompt: bool,
     session_hold: Option<&'static str>,
@@ -173,7 +176,8 @@ struct Desktop {
     registry_rev: u64,
     properties_rev: u64,
     status_rev: u64,
-    next_backup: Instant,
+    /// None while a check is running, which includes the backups it makes.
+    next_backup: Option<Instant>,
     _watches: Vec<Subscription>,
     _heartbeat: Task<()>,
 }
@@ -279,6 +283,7 @@ impl Desktop {
             hide_addresses,
             ask_close: true,
             closing: false,
+            closing_servers: Vec::new(),
             close_check: false,
             close_prompt: false,
             session_hold: None,
@@ -288,7 +293,7 @@ impl Desktop {
             registry_rev: 0,
             properties_rev: 0,
             status_rev: 0,
-            next_backup: Instant::now() + Duration::from_secs(900),
+            next_backup: Some(Instant::now() + Duration::from_secs(60)),
             _watches: watches,
             _heartbeat: heartbeat,
         }

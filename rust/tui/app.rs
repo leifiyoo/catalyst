@@ -19,7 +19,7 @@ use ratatui::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
@@ -37,6 +37,8 @@ type TestJob = (
     Value,
     Box<dyn FnOnce(&mut Tui, Result<Value, String>) + Send>,
 );
+
+const QUIT_TITLE: &str = "Quit Catalyst";
 
 /// How long quitting lets a list finish its read, change and write steps.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
@@ -105,6 +107,7 @@ fn changes_files(action: &str) -> bool {
             | "configureNgrokAuthtoken"
             | "removeNgrokAuthtoken"
             | "setNgrokEnabled"
+            | "installNgrok"
     )
 }
 
@@ -154,6 +157,9 @@ pub struct Tui {
     refreshed: Instant,
     refresh_state: Refresh,
     list_jobs: HashSet<(String, &'static str)>,
+    /// The newest running read per server and action.
+    loads: HashMap<(String, &'static str), u64>,
+    last_load: u64,
     ticked: Instant,
     #[cfg(test)]
     pub test_jobs: Option<std::collections::VecDeque<TestJob>>,
@@ -223,6 +229,8 @@ impl Tui {
             refreshed: Instant::now(),
             refresh_state: Refresh::Idle,
             list_jobs: HashSet::new(),
+            loads: HashMap::new(),
+            last_load: 0,
             ticked: Instant::now(),
             #[cfg(test)]
             test_jobs: Default::default(),
@@ -321,6 +329,36 @@ impl Tui {
                 }
             }
         });
+    }
+
+    /// Reads something for display. When the same is asked for again before the answer is
+    /// there, only the newest answer counts, so an old one can't overwrite it.
+    pub fn load(
+        &mut self,
+        action: &'static str,
+        args: Value,
+        done: impl FnOnce(&mut Tui, Result<Value, String>) + Send + 'static,
+    ) {
+        let key = (args[0].as_str().unwrap_or_default().to_owned(), action);
+        self.last_load += 1;
+        let load = self.last_load;
+        self.loads.insert(key.clone(), load);
+        self.run(action, args, move |t, result| {
+            if t.loads.get(&key) == Some(&load) {
+                t.loads.remove(&key);
+                done(t, result);
+            }
+        });
+    }
+
+    /// Ignores the answer of a running read that a change has made outdated.
+    pub fn forget_load(&mut self, action: &'static str) {
+        self.loads.retain(|(_, load), _| *load != action);
+    }
+
+    /// Whether a read is still running. Polling waits for it instead of piling up more.
+    pub fn loading(&self, id: &str, action: &'static str) -> bool {
+        self.loads.contains_key(&(id.to_owned(), action))
     }
 
     pub fn list_busy(&self, id: &str, list: &'static str) -> bool {
@@ -479,19 +517,30 @@ impl Tui {
     }
 
     pub fn request_quit(&mut self) {
+        if matches!(&self.modal, Some(Modal::Confirm { title, .. }) if title == QUIT_TITLE) {
+            return;
+        }
         let running = self.running();
         let dirty = self.server.as_ref().is_some_and(|s| s.files.dirty());
-        if dirty || running > 0 {
+        let lost = self.app.lost_on_quit();
+        if dirty || running > 0 || lost.is_some() {
             let mut messages = Vec::new();
             if dirty {
                 messages.push("Quitting discards unsaved file edits.".to_owned());
+            }
+            if let Some(lost) = lost {
+                messages.push(format!("Quitting cancels the running {lost}."));
             }
             if running > 0 {
                 messages.push(format!(
                     "Quitting stops {running} running server(s) and saves their worlds first."
                 ));
             }
-            self.modal = Some(Modal::confirm("Quit Catalyst", messages.join("\n"), |t| {
+            // An open dialog may hold typed text. It comes back when the answer is no.
+            if let Some(open) = self.modal.take() {
+                self.waiting.push_front(open);
+            }
+            self.modal = Some(Modal::confirm(QUIT_TITLE, messages.join("\n"), |t| {
                 t.quit = true
             }));
         } else {
@@ -579,6 +628,10 @@ impl Tui {
         let handled = match self.view {
             View::Create => true,
             View::Server => self.server_scroll(up),
+            View::Assistant => {
+                self.chat.scroll_by(up, 3);
+                true
+            }
             _ => false,
         };
         if !handled {
@@ -687,7 +740,7 @@ impl Tui {
             View::Home => "↑↓ select · Enter open · n new · i import · s start · x stop · a ask AI · p preferences · ? help · q quit",
             View::Create => "↑↓ field · ←→ change · Enter select/create · Esc cancel",
             View::Server => return self.server_hints(),
-            View::Assistant => "Enter send · ↑↓ actions · Ctrl-A apply action · Esc back",
+            View::Assistant => "Enter send · PgUp/PgDn scroll · ↑↓ actions · Ctrl-A apply action · Esc back",
             View::Prefs => "↑↓ select · Enter change · Esc back",
         }
         .to_owned()
@@ -732,8 +785,7 @@ pub fn run(
     let mut drawn: Option<Instant> = None;
     'ui: while !exiting(&tui) {
         // Between events and results only fading messages and creation progress change.
-        if tui.view == View::Create || drawn.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-        {
+        if tui.create.busy || drawn.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             terminal.draw(|frame| tui.draw(frame))?;
             drawn = Some(Instant::now());
         }

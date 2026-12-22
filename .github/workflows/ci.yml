@@ -36,6 +36,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
       - name: Run unit tests
         run: cargo test --locked --no-default-features
 
@@ -62,3 +67,23 @@ jobs:
           for package in npm-out/@catalystmc/*/ npm-out/catalyst-mc/; do npm pack "./$package" --pack-destination npm-tarballs; done
           npm install --global --prefix "$RUNNER_TEMP/npm" ./npm-tarballs/*.tgz
           test "$("$RUNNER_TEMP/npm/bin/catalyst" --version)" = "Catalyst $version"
+
+  plugin:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Test the analytics plugin
+        working-directory: catalyst-plugin
+        run: sh ./gradlew check

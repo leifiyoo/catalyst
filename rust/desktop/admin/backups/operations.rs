@@ -153,6 +153,11 @@ impl Admin {
                     {
                         Feedback::Saved("Backup cancelled.")
                     }
+                    Err(error)
+                        if operation == Operation::Restore && error == "Restore cancelled" =>
+                    {
+                        Feedback::Saved("Restore cancelled.")
+                    }
                     Err(message) => Feedback::fail(operation.phrase(), message),
                 };
                 if restored {

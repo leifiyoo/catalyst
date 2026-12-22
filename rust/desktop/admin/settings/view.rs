@@ -205,11 +205,19 @@ impl Admin {
                             Some(FileOperation::Export) => "Exporting…",
                             _ => "Export ZIP",
                         })
-                        .disabled(!self.stopped() || busy || s.file_operation())
-                        .tooltip(if self.stopped() {
-                            "Export as ZIP"
-                        } else {
+                        .disabled(
+                            !self.stopped()
+                                || busy
+                                || s.file_operation()
+                                || self.files_mutating
+                                || self.backups.working(),
+                        )
+                        .tooltip(if !self.stopped() {
                             "Stop the server before exporting."
+                        } else if self.files_mutating || self.backups.working() {
+                            "Wait for the current operation to finish."
+                        } else {
+                            "Export as ZIP"
                         })
                         .on_click(cx.listener(|this, _, w, cx| this.choose_export(w, cx))),
                 ),

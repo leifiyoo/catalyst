@@ -97,28 +97,7 @@ impl Render for Desktop {
             )
             .child(self.dock(cx))
             .child(super::smooth::autoscroll::marker(p.tray, p.text))
-            .when(self.closing, |tree| {
-                tree.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(p.background)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            column()
-                                .gap(px(Metrics::TITLE_GAP))
-                                .child(typography(TypeRole::Title).child("Closing Catalyst"))
-                                .child(
-                                    typography(TypeRole::Body)
-                                        .text_color(p.muted)
-                                        .child(self.closing_status(cx)),
-                                ),
-                        ),
-                )
-            })
+            .when(self.closing, |tree| tree.child(self.closing_screen(cx)))
     }
 }
 

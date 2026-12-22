@@ -7,7 +7,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bin=catalyst=/STACK:8388608");
         }
         embed_resource::compile("rust/catalyst.rc", embed_resource::NONE)
-            .manifest_optional()
+            .manifest_required()
             .expect("compile Catalyst's Windows icon");
     }
 }

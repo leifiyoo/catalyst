@@ -479,7 +479,7 @@ impl Modal {
                 KeyCode::Down => Some(Modal::Text {
                     title,
                     body,
-                    scroll: scroll + 1,
+                    scroll: scroll.saturating_add(1),
                 }),
                 KeyCode::PageUp => Some(Modal::Text {
                     title,
@@ -489,7 +489,7 @@ impl Modal {
                 KeyCode::PageDown => Some(Modal::Text {
                     title,
                     body,
-                    scroll: scroll + 10,
+                    scroll: scroll.saturating_add(10),
                 }),
                 _ => Some(Modal::Text {
                     title,

@@ -13,8 +13,14 @@ use serde_json::{Value, json};
 
 const GREETING: &str = "Hi! Ask me anything about your Minecraft servers, plugins or settings.";
 
+/// The assistant itself only looks at the last few messages.
+const SENT_MESSAGES: usize = 15;
+const KEPT_MESSAGES: usize = 200;
+
 pub struct Message {
     user: bool,
+    /// An error shown in the chat, which the assistant never said.
+    failed: bool,
     text: String,
     actions: Vec<Value>,
 }
@@ -27,6 +33,25 @@ pub struct Chat {
     sending: bool,
     selected: usize,
     enabled: Option<bool>,
+    /// Rows scrolled up from the newest message.
+    scroll: usize,
+}
+
+impl Chat {
+    fn push(&mut self, message: Message) {
+        self.scroll = 0;
+        self.messages.push(message);
+        let old = self.messages.len().saturating_sub(KEPT_MESSAGES);
+        self.messages.drain(..old);
+    }
+
+    pub fn scroll_by(&mut self, up: bool, rows: usize) {
+        self.scroll = if up {
+            self.scroll.saturating_add(rows)
+        } else {
+            self.scroll.saturating_sub(rows)
+        };
+    }
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -110,7 +135,7 @@ impl Tui {
             self.chat.selected = 0;
             self.chat.server = server;
         }
-        self.run("getAiAssistantSettings", json!([]), |t, r| {
+        self.load("getAiAssistantSettings", json!([]), |t, r| {
             if let Ok(settings) = r {
                 t.chat.enabled = settings["enabled"].as_bool();
             }
@@ -140,6 +165,9 @@ impl Tui {
                 let len = self.actions_of_last().len();
                 ui::mv(&mut self.chat.selected, len, &key);
             }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                self.chat.scroll_by(key.code == KeyCode::PageUp, 10);
+            }
             KeyCode::Char('a') if ui::ctrl(&key, 'a') => {
                 let actions = self.actions_of_last();
                 let Some(action) = actions.get(self.chat.selected).cloned() else {
@@ -163,8 +191,9 @@ impl Tui {
                                     let undo =
                                         v["undoAction"].is_object() && t.chat.server == server;
                                     t.chat.selected = 0;
-                                    t.chat.messages.push(Message {
+                                    t.chat.push(Message {
                                         user: false,
+                                        failed: false,
                                         text: ui::text(&v, "message"),
                                         actions: undo
                                             .then(|| v["undoAction"].clone())
@@ -186,15 +215,18 @@ impl Tui {
                 if body.is_empty() {
                     return;
                 }
-                self.chat.messages.push(Message {
+                self.chat.push(Message {
                     user: true,
+                    failed: false,
                     text: body,
                     actions: Vec::new(),
                 });
                 self.chat.selected = 0;
                 self.chat.sending = true;
                 let mut history = vec![json!({"role": "assistant", "content": GREETING})];
-                history.extend(self.chat.messages.iter().map(|m| {
+                let said: Vec<&Message> = self.chat.messages.iter().filter(|m| !m.failed).collect();
+                let recent = &said[said.len().saturating_sub(SENT_MESSAGES)..];
+                history.extend(recent.iter().map(|m| {
                     json!({"role": if m.user { "user" } else { "assistant" }, "content": m.text})
                 }));
                 let mut context =
@@ -219,8 +251,9 @@ impl Tui {
                         t.chat.sending = false;
                         t.chat.selected = 0;
                         match r {
-                            Ok(v) => t.chat.messages.push(Message {
+                            Ok(v) => t.chat.push(Message {
                                 user: false,
+                                failed: false,
                                 text: ui::text(&v, "reply"),
                                 actions: v["actions"]
                                     .as_array()
@@ -228,8 +261,9 @@ impl Tui {
                                     .cloned()
                                     .unwrap_or_default(),
                             }),
-                            Err(error) => t.chat.messages.push(Message {
+                            Err(error) => t.chat.push(Message {
                                 user: false,
+                                failed: true,
                                 text: format!("⚠ {error}"),
                                 actions: Vec::new(),
                             }),
@@ -284,7 +318,9 @@ impl Tui {
         if self.chat.sending {
             rows.push(Line::styled("Catalyst is thinking…", dim()));
         }
-        let start = rows.len().saturating_sub(height);
+        let bottom = rows.len().saturating_sub(height);
+        self.chat.scroll = self.chat.scroll.min(bottom);
+        let start = bottom - self.chat.scroll;
         let title = match &self.chat.server {
             Some(id) => format!(
                 "Catalyst AI · {}",

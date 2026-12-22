@@ -1,5 +1,5 @@
 use super::{copy_buffered, files, managed_root, precompressed};
-use crate::{App, util};
+use crate::{App, backups::Backups, util};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
@@ -231,6 +231,7 @@ fn write_archive(
     staged: &mut NamedTempFile,
     record: &Value,
     limits: ArchiveLimits,
+    backups: &Backups,
 ) -> Result<()> {
     let mut manifest = json!({
         "version": "1.0", "exportedAt": util::now(), "server": {
@@ -304,7 +305,7 @@ fn write_archive(
                 options = options.compression_method(CompressionMethod::Stored);
             }
             zip.start_file(name, options)?;
-            let written = copy_buffered(file.take(remaining + 1), &mut zip)?;
+            let written = copy_buffered(backups.until_closing(file.take(remaining + 1)), &mut zip)?;
             ensure!(written <= remaining, "The server is too large to export.");
             remaining -= written;
         }
@@ -378,7 +379,7 @@ fn export_with_limits(
         None => parent.join(format!("{name}-export.zip")),
     };
     let mut staged = NamedTempFile::new_in(&parent)?;
-    write_archive(&server, &output, &mut staged, &record, limits)?;
+    write_archive(&server, &output, &mut staged, &record, limits, &app.backups)?;
     staged.as_file().sync_all()?;
     let result = if let Some(destination) = destination {
         staged.persist(&output).map_err(|error| error.error)?;

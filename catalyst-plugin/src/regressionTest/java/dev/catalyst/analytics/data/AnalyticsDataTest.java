@@ -3,6 +3,7 @@ package dev.catalyst.analytics.data;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.catalyst.analytics.CatalystAnalyticsPlugin;
+import dev.catalyst.analytics.GeoLocationService;
 import dev.catalyst.analytics.collector.TpsCollectorTest;
 import dev.catalyst.analytics.listener.ClientBrandListener;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -28,6 +29,7 @@ public class AnalyticsDataTest {
         trackingPrecedence(config);
         TpsCollectorTest.run();
         intervalsAndBrands();
+        rateLimit();
         historyShrinksDuringSnapshot();
 
         Path root = Files.createTempDirectory("catalyst-analytics-");
@@ -38,6 +40,8 @@ public class AnalyticsDataTest {
             damagedFileIsKept(root, config);
             sessionsAcrossRestart(root, config);
             addressesExpire(root, config);
+            countersFromSeveralThreads(root, config);
+            unchangedFilesAreNotRewritten(root, config);
         } finally {
             try (var paths = Files.walk(root)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -204,11 +208,17 @@ public class AnalyticsDataTest {
         player = reloaded.getPlayer("test-player");
         expect(player.online && player.joinCount == 1, "A reload should not count as a join.");
 
+        player.countedAt -= minute;
+        reloaded.endSessions();
+        expect(!player.online && player.totalPlayTimeSeconds == 180, "Ending sessions should count them.");
+        reloaded.resumeSession("test-player", "Test");
+        expect(player.online && player.joinCount == 1, "Reloading the settings should not count as a join.");
+
         config.set("tracking.track-playtime", false);
         player.countedAt -= minute;
         reloaded.updateOnlinePlaytimes();
         config.set("tracking.track-playtime", null);
-        expect(player.totalPlayTimeSeconds == 120, "Disabled playtime tracking should count nothing.");
+        expect(player.totalPlayTimeSeconds == 180, "Disabled playtime tracking should count nothing.");
     }
 
     private static void addressesExpire(Path root, YamlConfiguration config) {
@@ -224,6 +234,54 @@ public class AnalyticsDataTest {
         config.set("tracking.track-geolocation", false);
         data.cleanupOldData();
         expect(data.getCachedGeo("192.0.2.1") == null, "Disabling geolocation should remove stored addresses.");
+    }
+
+    private static void countersFromSeveralThreads(Path root, YamlConfiguration config) throws Exception {
+        Path folder = root.resolve("threads");
+        DataManager data = manager(folder, config);
+        data.recordJoin("test-player", "Test");
+        Thread[] threads = new Thread[4];
+        for (int i = 0; i < threads.length; i++) {
+            threads[i] = new Thread(() -> {
+                for (int n = 0; n < 20_000; n++) {
+                    data.recordKill("test-player");
+                    data.recordCommand("test-player");
+                }
+            });
+            threads[i].start();
+        }
+        for (Thread thread : threads) thread.join();
+        data.saveAll();
+        JsonObject saved = player(readSnapshot(folder.resolve("analytics.json")));
+        expect(saved.get("kills").getAsInt() == 80_000 && saved.get("commandsExecuted").getAsInt() == 80_000,
+                "Events from several threads should all be counted.");
+    }
+
+    private static void unchangedFilesAreNotRewritten(Path root, YamlConfiguration config) throws IOException {
+        Path folder = root.resolve("unchanged");
+        DataManager data = manager(folder, config);
+        data.recordJoin("test-player", "Test");
+        data.addTpsSample(20);
+        data.saveAll();
+        Path history = folder.resolve("tps_history.json");
+        Files.writeString(history, "marker");
+        data.recordChat("test-player");
+        data.saveAll();
+        expect(Files.readString(history).equals("marker"), "An unchanged history should not be written again.");
+        expect(Files.readString(folder.resolve("players.json")).contains("\"chatMessages\": 1"),
+                "Changed players should be written.");
+        data.addTpsSample(19);
+        data.saveAll();
+        expect(Files.readString(history).contains("19.0"), "A new sample should be written.");
+    }
+
+    private static void rateLimit() {
+        var limiter = new GeoLocationService.RateLimiter();
+        long minute = 60_000_000_000L;
+        expect(limiter.allow(-5, 2) && limiter.allow(0, 2) && !limiter.allow(1, 2),
+                "Only the allowed number of lookups should run per minute.");
+        expect(!limiter.allow(minute - 6, 2) && limiter.allow(minute, 2), "The next minute should allow lookups again.");
+        expect(!new GeoLocationService.RateLimiter().allow(0, 0), "A limit of zero should allow nothing.");
     }
 
     private static void intervalsAndBrands() {

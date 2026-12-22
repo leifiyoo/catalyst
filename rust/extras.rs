@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
     sync::Arc,
 };
@@ -13,6 +13,8 @@ use std::{
 const PREFERENCES: &str = "preferences.json";
 const ANALYTICS_JAR: &str = "plugins/CatalystAnalytics.jar";
 const ANALYTICS_DATA: &str = "plugins/CatalystAnalytics/data/analytics.json";
+/// The plugin writes a few MB even for busy servers. A longer file counts as unreadable.
+const MAX_ANALYTICS_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
     match action {
@@ -74,8 +76,11 @@ fn analytics_data(app: &App, id: &str) -> Value {
     let Ok(path) = util::safe_path(&root, ANALYTICS_DATA) else {
         return failure("Failed to read analytics data");
     };
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path)
+        .and_then(|file| file.take(MAX_ANALYTICS_BYTES).read_to_end(&mut bytes));
+    match read {
+        Ok(_) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(data) => json!({ "success": true, "data": data }),
             Err(_) => failure("Failed to read analytics data"),
         },

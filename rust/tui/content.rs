@@ -78,7 +78,7 @@ impl Tui {
             return;
         };
         let id = target.id.clone();
-        self.run(
+        self.load(
             "listModrinthInstalls",
             json!([target.id, target.kind]),
             move |t, r| {
@@ -271,9 +271,6 @@ impl Tui {
                             return;
                         };
                         s.content.leave();
-                        if t.modal.is_some() {
-                            return;
-                        }
                         match r {
                             Ok(Value::Array(versions)) if !versions.is_empty() => {
                                 let mut labels = vec!["Latest compatible version".to_owned()];
@@ -285,7 +282,7 @@ impl Tui {
                                         ui::text(v, "fileName")
                                     )
                                 }));
-                                t.modal = Some(Modal::select(
+                                t.show(Modal::select(
                                     format!("Install {}", ui::text(&hit, "title")),
                                     labels,
                                     move |t, index| {

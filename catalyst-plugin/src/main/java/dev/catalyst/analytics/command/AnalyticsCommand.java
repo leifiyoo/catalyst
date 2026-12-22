@@ -33,7 +33,7 @@ public class AnalyticsCommand implements CommandExecutor {
 
         switch (args[0].toLowerCase()) {
             case "reload":
-                plugin.reloadConfig();
+                plugin.reload();
                 sender.sendMessage(ChatColor.GREEN + "CatalystAnalytics config reloaded.");
                 break;
 

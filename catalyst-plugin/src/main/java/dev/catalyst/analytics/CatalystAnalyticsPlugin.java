@@ -6,6 +6,7 @@ import dev.catalyst.analytics.data.DataManager;
 import dev.catalyst.analytics.listener.*;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
@@ -31,6 +32,26 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
         dataManager = new DataManager(this);
         dataManager.loadAll();
 
+        startTracking();
+
+        // Register commands
+        getCommand("analytics").setExecutor(new AnalyticsCommand(this));
+
+        getLogger().info("CatalystAnalytics v" + getDescription().getVersion() + " enabled! (file-based mode)");
+    }
+
+    /** Reads config.yml again and applies it, including what is tracked and how often. */
+    public void reload() {
+        HandlerList.unregisterAll(this);
+        Bukkit.getScheduler().cancelTasks(this);
+        Bukkit.getMessenger().unregisterIncomingPluginChannel(this);
+        reloadConfig();
+        // Players stay online for the new settings only when joins are still tracked.
+        dataManager.endSessions();
+        startTracking();
+    }
+
+    private void startTracking() {
         // Initialize geolocation service
         geoLocationService = new GeoLocationService(this);
 
@@ -94,11 +115,6 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
 
         // Schedule data cleanup (every hour)
         Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> dataManager.cleanupOldData(), 20L * 60, 20L * 60 * 60);
-
-        // Register commands
-        getCommand("analytics").setExecutor(new AnalyticsCommand(this));
-
-        getLogger().info("CatalystAnalytics v" + getDescription().getVersion() + " enabled! (file-based mode)");
     }
 
     @Override
