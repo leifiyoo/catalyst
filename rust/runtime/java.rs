@@ -57,7 +57,7 @@ fn parse_version(text: &str) -> Option<u32> {
     Some(major)
 }
 
-fn probe(path: &Path) -> Option<u32> {
+pub(super) fn probe(path: &Path) -> Option<u32> {
     let mut child = util::command(path)
         .arg("-version")
         .stdin(Stdio::null())

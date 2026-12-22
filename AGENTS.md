@@ -5,6 +5,7 @@ Catalyst is a native Rust desktop manager for Minecraft servers. The desktop use
 ## Commands
 
 - `cargo run --locked` starts the app. Add `-- --data-dir <scratch-folder>` to keep development and testing away from live servers and settings.
+- `cargo run --locked --no-default-features --bin catalyst-tui -- --data-dir <scratch-folder>` starts the terminal app. On Linux or WSL use `--no-default-features` for every cargo command.
 - `cargo test --locked`, `cargo fmt --all -- --check`, and `cargo clippy --locked --all-targets -- -D warnings` are the CI checks.
 - `cargo build --locked --release` builds the Windows executable. Copy it to `dist/native/` before `bach build` to create the installer. See the [README](README.md) for the release flow.
 
@@ -15,6 +16,8 @@ Catalyst is a native Rust desktop manager for Minecraft servers. The desktop use
 - `rust/runtime.rs` and `rust/runtime/`: Minecraft and Java provisioning, process lifecycle, live console and performance metrics.
 - `rust/store.rs`, `rust/store/`, `rust/backups.rs`, and `rust/backups/`: JSON server registry, server files, import/export, and scheduled or manual backups.
 - `rust/modrinth.rs`, `rust/ngrok.rs`, and `rust/extras/`: external integrations.
+- `rust/tui/`: the `catalyst-tui` terminal app (ratatui), built with `--no-default-features` on Linux and servers. It calls the same `App::call` actions as the desktop; run work through `Tui::run`, never on the UI thread.
+- `npm/` and `scripts/install.sh`: how the terminal app ships. The release workflow builds static musl Linux, macOS and Windows executables, attaches them to the GitHub release and publishes `catalyst-mc` plus one `catalyst-mc-<platform>` package per executable to npm.
 - `rust/desktop/`: retained GPUI views. Use `design.rs` for typography and color roles. Run disk, network, and process work off the UI thread through `service::run`.
 - `catalyst-plugin/`: Java plugin source. `resources/plugins/CatalystAnalytics.jar` is embedded in the desktop executable and installed into supported servers when enabled.
 

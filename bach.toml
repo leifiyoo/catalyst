@@ -4,7 +4,7 @@
 
 [app]
 name = "Catalyst"
-version = "2.0.0"
+version = "2.1.0"
 publisher = "leifiyoo"
 description = "A desktop manager for Minecraft servers."
 website = "https://github.com/leifiyoo/catalyst"
@@ -14,7 +14,7 @@ executable = "catalyst.exe"
 icon = "build/icon.ico"
 
 [files]
-# The executable and the Bach-managed installation marker.
+# The executable, license and Bach-managed installation marker.
 source = "dist/native"
 
 [updates]

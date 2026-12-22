@@ -41,6 +41,71 @@ pub fn write_json(path: &Path, data: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Free bytes on the volume that holds `path`. A system without a usable `df` reports no
+/// limit, so the check can't block restores there.
+#[cfg(unix)]
+pub(crate) fn available_space(path: &Path) -> Result<u64> {
+    let output = Command::new("df")
+        .arg("-Pk")
+        .arg(path.canonicalize()?)
+        .env("LC_ALL", "C")
+        .output();
+    Ok(output
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_df(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or(u64::MAX))
+}
+
+/// Reads the "Available" column, the number before the capacity percentage. Device names
+/// and mount points may contain spaces.
+#[cfg(unix)]
+fn parse_df(output: &str) -> Option<u64> {
+    let fields: Vec<_> = output.lines().last()?.split_whitespace().collect();
+    fields.windows(4).find_map(|columns| {
+        columns[3].strip_suffix('%')?.parse::<u64>().ok()?;
+        columns[0].parse::<u64>().ok()?;
+        columns[1].parse::<u64>().ok()?;
+        Some(columns[2].parse::<u64>().ok()?.saturating_mul(1024))
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn available_space(path: &Path) -> Result<u64> {
+    use std::{iter::once, os::windows::ffi::OsStrExt, ptr};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+
+    let path: Vec<_> = path
+        .canonicalize()?
+        .as_os_str()
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let mut available = 0;
+    // Request the bytes available to this user so filesystem quotas are respected.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("Could not determine free disk space.");
+    }
+    Ok(available)
+}
+
 /// Restrict paths from the UI and archives to the server tree. The last component may be new.
 /// Windows-style separators are accepted on every system for compatibility with existing exports.
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -107,6 +172,7 @@ pub(crate) fn file_name_is_safe(name: &str) -> bool {
 }
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -166,6 +232,20 @@ pub fn download_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_space_reads_the_volume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let space = available_space(temp.path())?;
+        assert!(space > 0 && space < u64::MAX);
+        #[cfg(unix)]
+        {
+            let table = "Filesystem 1024-blocks Used Available Capacity Mounted on\n//nas/my share 1000 400 600 40% /mnt/my share\n";
+            assert_eq!(parse_df(table), Some(600 * 1024));
+            assert_eq!(parse_df("no numbers here"), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn accepts_nested_paths_but_rejects_traversal_and_device_aliases() {

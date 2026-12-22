@@ -151,8 +151,27 @@ impl Desktop {
         if self.closing || self.close_prompt {
             return;
         }
+        if !self.ask_close {
+            self.finish_close(false, w, cx);
+            return;
+        }
+        self.close_prompt = true;
+        let app = self.service.clone();
+        let work = cx.background_spawn(async move { app.running_count() > 0 });
+        cx.spawn_in(w, async move |this, cx| {
+            let running = work.await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.close_prompt = false;
+                    this.finish_close(running && this.ask_close, w, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn finish_close(&mut self, running: bool, w: &mut Window, cx: &mut Context<Self>) {
         let dirty = self.server.as_ref().is_some_and(|server| server.dirty(cx));
-        let running = self.service.running_count() > 0 && self.ask_close;
         if !(dirty || running) {
             self.shutdown(w, cx);
             return;

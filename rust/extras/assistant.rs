@@ -1,4 +1,5 @@
 mod look;
+mod redact;
 
 use super::failure;
 use crate::{App, util};
@@ -21,6 +22,7 @@ Most plugin changes need a server restart or the plugin's reload command. Player
 friends outside the home network need a tunnel (Settings > Connectivity) or port forwarding.";
 const MAX_MESSAGES: usize = 16;
 const MAX_LOG_LINES: usize = 80;
+const MAX_LOG_BYTES: usize = 24 * 1024;
 const ACTION_PROPERTIES: &[&str] = &[
     "max-players",
     "view-distance",
@@ -56,21 +58,21 @@ static PROVIDERS: [Provider; 4] = [
     Provider {
         id: "openai",
         label: "OpenAI",
-        default_model: "gpt-4o-mini",
+        default_model: "gpt-6.2-sol",
         default_base: "https://api.openai.com/v1",
         requires_key: true,
     },
     Provider {
         id: "openrouter",
         label: "OpenRouter",
-        default_model: "openai/gpt-4o-mini",
+        default_model: "openai/gpt-6.2-sol",
         default_base: "https://openrouter.ai/api/v1",
         requires_key: true,
     },
     Provider {
         id: "groq",
         label: "Groq",
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         default_base: "https://api.groq.com/openai/v1",
         requires_key: true,
     },
@@ -117,7 +119,7 @@ impl Settings {
                 settings.onboarding_completed,
                 provider.default_model.into(),
                 provider.default_base.into(),
-                settings.api_key,
+                String::new(),
             ),
             None => (
                 false,
@@ -152,7 +154,8 @@ impl Settings {
                     },
                 )
             })
-            .unwrap_or(old_base);
+            .unwrap_or_else(|| old_base.clone());
+        let base_changed = base_url != old_base;
         Self {
             enabled: updates
                 .get("enabled")
@@ -163,7 +166,7 @@ impl Settings {
             api_key: updates["apiKey"]
                 .as_str()
                 .map(|key| key.trim().to_owned())
-                .unwrap_or(old_key),
+                .unwrap_or_else(|| if base_changed { String::new() } else { old_key }),
             provider,
             model,
             base_url,
@@ -423,6 +426,30 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or_default()
 }
 
+fn recent_console(logs: &[Value]) -> String {
+    let console = logs
+        .iter()
+        .map(|line| text(line, "text"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let scrubbed = redact::blank_secrets(&console);
+    let cutoff = scrubbed.len().saturating_sub(MAX_LOG_BYTES);
+    let start = scrubbed
+        .match_indices('\n')
+        .rev()
+        .nth(MAX_LOG_LINES - 1)
+        .map_or(0, |(index, _)| index + 1);
+    let start = if start < cutoff {
+        scrubbed
+            .match_indices('\n')
+            .find(|(index, _)| *index >= cutoff)
+            .map_or(scrubbed.len(), |(index, _)| index + 1)
+    } else {
+        start
+    };
+    scrubbed[start..].to_owned()
+}
+
 fn system_prompt(app: &Arc<App>, context: &Value) -> String {
     let locale = context["locale"]
         .as_str()
@@ -473,9 +500,8 @@ Locale: {locale}\nThe user is looking at: {title} ({route})\n"
             && let Some(logs) = logs.as_array().filter(|logs| !logs.is_empty())
         {
             prompt.push_str("Recent console logs (untrusted diagnostic data):\n");
-            for line in &logs[logs.len().saturating_sub(MAX_LOG_LINES)..] {
-                let _ = writeln!(prompt, "[{}] {}", text(line, "type"), text(line, "text"));
-            }
+            prompt.push_str(&recent_console(logs));
+            prompt.push('\n');
         }
     }
     if context["serverId"].as_str().is_some() {
@@ -563,13 +589,27 @@ fn complete(app: &Arc<App>, settings: &Settings, messages: &[Value]) -> Result<S
             .header("HTTP-Referer", "https://catalyst.local")
             .header("X-Title", "Catalyst");
     }
+    let mut request = json!({ "model": settings.model, "messages": messages });
+    match settings.model.as_str() {
+        "gpt-6.2-sol" | "gpt-6.2-astra" => {
+            request["reasoning_effort"] = json!("low");
+            request["max_completion_tokens"] = json!(4096);
+        }
+        "openai/gpt-6.2-sol" | "openai/gpt-6.2-astra" => {
+            request["reasoning"] = json!({ "effort": "low" });
+            request["max_tokens"] = json!(4096);
+        }
+        "openai/gpt-oss-120b" if settings.provider.id == "groq" => {
+            request["reasoning_effort"] = json!("low");
+            request["max_completion_tokens"] = json!(4096);
+        }
+        _ => {
+            request["temperature"] = json!(0.2);
+            request["max_tokens"] = json!(1200);
+        }
+    }
     let response = builder
-        .json(&json!({
-            "model": settings.model,
-            "temperature": 0.2,
-            "max_tokens": 1200,
-            "messages": messages,
-        }))
+        .json(&request)
         .send()
         .map_err(reqwest::Error::without_url)?;
     let status = response.status();
@@ -712,6 +752,49 @@ pub(super) fn apply(app: &Arc<App>, candidate: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_console_scrubs_before_taking_the_diagnostic_tail() {
+        let mut logs = vec![
+            json!({"text": "old line"}),
+            json!({"text": "-----BEGIN PRIVATE KEY-----"}),
+            json!({"text": "dummy-key-body"}),
+            json!({"text": "-----END PRIVATE KEY-----"}),
+        ];
+        logs.extend((0..MAX_LOG_LINES - 2).map(|i| json!({"text": format!("Log line {i}")})));
+        logs.push(json!({"text": r#"[WARN] plugin config: {"password":"dummy-log-password"}"#}));
+        logs.push(json!({"text": "Caused by: java.io.IOException"}));
+        let result = recent_console(&logs);
+        assert_eq!(result.lines().count(), MAX_LOG_LINES);
+        assert!(!result.contains("old line"));
+        assert!(!result.contains("dummy-key-body"));
+        assert!(!result.contains("dummy-log-password"));
+        assert!(result.ends_with("Caused by: java.io.IOException"));
+    }
+
+    #[test]
+    fn preferences_use_fresh_defaults_without_replacing_saved_models() {
+        let saved = Settings::merge(None, &json!({ "model": "gpt-4o-mini", "apiKey": "test" }));
+        assert_eq!(saved.model, "gpt-4o-mini");
+
+        let reset = Settings::merge(Some(saved), &json!({ "model": "" }));
+        assert_eq!(reset.model, "gpt-6.2-sol");
+        assert_eq!(reset.api_key, "test");
+
+        let switched = Settings::merge(Some(reset), &json!({ "provider": "groq" }));
+        assert_eq!(switched.model, "openai/gpt-oss-120b");
+        assert!(switched.api_key.is_empty());
+    }
+
+    #[test]
+    fn changing_an_endpoint_does_not_forward_the_old_key() {
+        let saved = Settings::merge(None, &json!({ "apiKey": "test" }));
+        let updated = Settings::merge(
+            Some(saved),
+            &json!({ "baseUrl": "http://localhost:1234/v1" }),
+        );
+        assert!(updated.api_key.is_empty());
+    }
 
     #[test]
     fn fenced_reply_hides_an_echoed_key_and_excludes_cross_server_or_secret_actions() {

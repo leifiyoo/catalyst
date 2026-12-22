@@ -187,6 +187,8 @@ pub(super) enum BackupSave {
 
 impl BackupSave {
     pub(super) fn observe(&mut self, message: &str) {
+        // Newer Paper prefixes command feedback with "System chat: ". Player chat always starts with "<".
+        let message = message.strip_prefix("System chat: ").unwrap_or(message);
         *self = match *self {
             Self::Disabling
                 if matches!(
@@ -272,6 +274,9 @@ mod tests {
         assert_eq!(save, BackupSave::Resuming);
         save.observe("Turned on world auto-saving");
         assert_eq!(save, BackupSave::Resumed);
+        save = BackupSave::Disabling;
+        save.observe("System chat: Automatic saving is now disabled");
+        assert_eq!(save, BackupSave::Flushing);
     }
 
     #[test]

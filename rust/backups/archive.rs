@@ -16,6 +16,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 use crate::util;
 
 const DIRECTORY: &str = "backups";
+const MAX_RESTORE_ENTRIES: usize = 1_000_000;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,11 +56,26 @@ impl BackupEntry {
     }
 }
 
-fn backup_component(name: &str) -> bool {
-    if cfg!(windows) {
-        name.eq_ignore_ascii_case(DIRECTORY)
-    } else {
-        name == DIRECTORY
+fn is_backup_dir(directory: &Path, _candidate: &Path, metadata: &Metadata) -> Result<bool> {
+    if !metadata.is_dir() || is_link(metadata) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(directory) {
+            Ok(backups) => Ok((backups.dev(), backups.ino()) == (metadata.dev(), metadata.ino())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match directory.canonicalize() {
+            Ok(backups) => Ok(backups == _candidate.canonicalize()?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -243,37 +259,48 @@ pub(super) fn write_zip(
 ) -> Result<()> {
     let mut selected = Vec::new();
     let mut total_bytes = 0u64;
-    let walker = WalkDir::new(root)
+    let directory = backup_dir(root)?;
+    let mut walker = WalkDir::new(root)
+        .min_depth(1)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.depth() == 1 && backup_component(&entry.file_name().to_string_lossy()) {
-                return false;
-            }
-            #[cfg(windows)]
-            if entry.file_type().is_dir()
-                && fs::symlink_metadata(entry.path()).is_ok_and(|metadata| is_link(&metadata))
-            {
-                return false;
-            }
-            true
-        });
-    for entry in walker {
+        .into_iter();
+    while let Some(entry) = walker.next() {
         check()?;
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if error.depth() == 0 => return Err(error.into()),
-            Err(_) => continue,
+            // A running server may delete temporary files at any time.
+            Err(error)
+                if error.depth() > 0
+                    && error
+                        .io_error()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).context("Could not walk the server folder for backup");
+            }
         };
-        if !entry.file_type().is_file() {
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || transient_session_lock(entry.path(), &error) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not inspect {}", entry.path().display()));
+            }
+        };
+        if entry.file_type().is_dir()
+            && (is_link(&metadata)
+                || (entry.depth() == 1 && is_backup_dir(&directory, entry.path(), &metadata)?))
+        {
+            walker.skip_current_dir();
             continue;
         }
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
         if !metadata.is_file() || is_link(&metadata) {
             continue;
         }
@@ -362,8 +389,7 @@ fn archive_components(name: &str) -> Result<impl Iterator<Item = &str>> {
         ensure!(
             safe_component(component)
                 && (index != 0
-                    || (!backup_component(component)
-                        && component.as_bytes().get(1) != Some(&b':'))),
+                    || (component != DIRECTORY && component.as_bytes().get(1) != Some(&b':'))),
             "Invalid backup entry: {name}"
         );
     }
@@ -376,14 +402,35 @@ fn restore_relative(name: &str) -> Result<PathBuf> {
 
 pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
     let parent = root.parent().context("Cannot restore a filesystem root")?;
+    let mut archive = ZipArchive::new(File::open(path)?)?;
+    if !archive.is_empty() {
+        check_restore_budget(
+            &archive,
+            util::available_space(root)?.min(util::available_space(parent)?),
+        )?;
+    }
     let staged = TempDir::with_prefix_in(".catalyst-restore-", parent)?;
     let incoming = staged.path().join("incoming");
     fs::create_dir(&incoming)?;
-    let mut archive = ZipArchive::new(File::open(path)?)?;
+    let directory = backup_dir(root)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name().context("Invalid filename in backup")?;
-        let output = incoming.join(restore_relative(&name)?);
+        let relative = restore_relative(&name)?;
+        let first = relative
+            .components()
+            .next()
+            .context("Invalid backup entry")?;
+        let candidate = root.join(first);
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => ensure!(
+                !is_backup_dir(&directory, &candidate, &metadata)?,
+                "The archive would overwrite the backups directory."
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let output = incoming.join(relative);
         ensure!(!entry.is_symlink(), "Symbolic link in backup: {name}");
         if entry.is_dir() {
             fs::create_dir_all(output)?;
@@ -393,7 +440,13 @@ pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
                 .write(true)
                 .create_new(true)
                 .open(&output)?;
-            io::copy(&mut entry, &mut file)?;
+            let size = entry.size();
+            let copied = io::copy(&mut entry.by_ref().take(size), &mut file)?;
+            ensure!(
+                copied == size && entry.read(&mut [0])? == 0,
+                "The size of {} does not match the backup archive.",
+                output.display()
+            );
             if let Some(time) = entry.last_modified().and_then(|time| {
                 Local
                     .with_ymd_and_hms(
@@ -418,18 +471,43 @@ pub(super) fn stage_restore(root: &Path, path: &Path) -> Result<TempDir> {
     Ok(staged)
 }
 
+fn check_restore_budget(archive: &ZipArchive<File>, mut available: u64) -> Result<()> {
+    ensure!(
+        archive.len() <= MAX_RESTORE_ENTRIES,
+        "The backup contains too many entries."
+    );
+    for index in 0..archive.len() {
+        let entry = archive.by_index_data(index)?;
+        ensure!(
+            entry.size() <= available,
+            "There is not enough free disk space to restore this backup."
+        );
+        ensure!(
+            !entry.is_dir() || entry.size() == 0,
+            "A backup directory entry contains file data."
+        );
+        available -= entry.size();
+    }
+    Ok(())
+}
+
 pub(super) fn restore(staged: TempDir, root: &Path) -> Result<()> {
     let incoming = staged.path().join("incoming");
     let previous = staged.path().join("previous");
     let before = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
     let after = fs::read_dir(&incoming)?.collect::<io::Result<Vec<_>>>()?;
+    let directory = backup_dir(root)?;
     fs::create_dir(&previous)?;
     let mut moved_out = Vec::new();
     let mut moved_in = Vec::new();
     let result = (|| -> Result<()> {
         for entry in before {
             let name = entry.file_name();
-            if !backup_component(&name.to_string_lossy()) {
+            if !is_backup_dir(
+                &directory,
+                &entry.path(),
+                &fs::symlink_metadata(entry.path())?,
+            )? {
                 fs::rename(entry.path(), previous.join(&name))?;
                 moved_out.push(name);
             }
@@ -648,6 +726,68 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap_err().to_string(), "Backup cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn backup_skips_a_file_deleted_while_it_runs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        let selected = root.join("level.dat");
+        fs::write(&selected, b"temporary")?;
+        fs::write(root.join("server.properties"), b"level-name=world")?;
+        let path = temp.path().join("partial");
+        write_zip(
+            &root,
+            &mut File::create(&path)?,
+            || Ok(()),
+            |percent, _, _| {
+                if percent == 5 {
+                    fs::remove_file(&selected)?;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(ZipArchive::new(File::open(path)?)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_checks_total_space_and_rejects_an_incorrect_declared_size() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        fs::write(root.join("level.dat"), b"live world")?;
+        let path = temp.path().join("fixture.zip");
+        let mut writer = ZipWriter::new(File::create(&path)?);
+        for name in ["one", "two"] {
+            writer.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )?;
+            writer.write_all(b"1234")?;
+        }
+        drop(writer.finish()?);
+        let archive = ZipArchive::new(File::open(&path)?)?;
+        check_restore_budget(&archive, 8)?;
+        assert!(
+            check_restore_budget(&archive, 7)
+                .unwrap_err()
+                .to_string()
+                .contains("free disk space")
+        );
+        drop(archive);
+        let mut bytes = fs::read(&path)?;
+        let central = bytes
+            .windows(4)
+            .position(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        bytes[central + 24..central + 28].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&path, bytes)?;
+        assert!(stage_restore(&root, &path).is_err());
+        assert_eq!(fs::read(root.join("level.dat"))?, b"live world");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
         Ok(())
     }
 }

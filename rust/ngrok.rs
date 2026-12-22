@@ -296,16 +296,32 @@ fn observe_exit(app: &Arc<App>, server_id: String, id: u64) {
     });
 }
 
-fn start(app: &Arc<App>, server_id: &str, port: u16) -> Result<String> {
-    ensure!(port != 0, "Invalid port number");
+fn enabled(app: &App) -> bool {
+    util::read_json(&settings(app)).is_ok_and(|data| data["enabled"].as_bool() == Some(true))
+}
+
+pub(crate) fn start_automatic(app: &Arc<App>, server_id: &str) -> Result<()> {
+    share_if_enabled(app, server_id, || start(app, server_id).map(|_| ()))
+}
+
+fn share_if_enabled(app: &App, server_id: &str, launch: impl FnOnce() -> Result<()>) -> Result<()> {
+    if enabled(app) && has_token(app) && app.server(server_id)?["useNgrok"].as_bool() != Some(false)
+    {
+        launch()?;
+    }
+    Ok(())
+}
+
+fn start(app: &Arc<App>, server_id: &str) -> Result<String> {
     let path = config(app);
-    let (id, mut output) = {
+    let (id, port, mut output) = {
         let mut state = app.ngrok.state.lock().unwrap();
         ensure!(!state.shutting_down, "Catalyst is shutting down");
-        ensure!(
-            app.runtime.accepts_tunnel(server_id),
-            "Server is not running"
-        );
+        let port = app
+            .runtime
+            .running_port(server_id)
+            .context("Server is not running")?;
+        ensure!(port != 0, "Invalid server port.");
         if let Some(tunnel) = state.tunnels.get_mut(server_id) {
             if tunnel.child.try_wait()?.is_none() {
                 let address = tunnel
@@ -348,7 +364,7 @@ fn start(app: &Arc<App>, server_id: &str, port: u16) -> Result<String> {
                 port,
             },
         );
-        (id, BufReader::new(output))
+        (id, port, BufReader::new(output))
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -455,7 +471,7 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
                 .as_u64()
                 .and_then(|p| u16::try_from(p).ok())
                 .context("Invalid port number");
-            match port.and_then(|port| start(app, server_id, port)) {
+            match port.and_then(|_| start(app, server_id)) {
                 Ok(address) => json!({"success": true, "publicUrl": address}),
                 Err(error) => flag(Err(error), "success"),
             }
@@ -473,10 +489,7 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
         ),
         "isNgrokAuthtokenConfigured" => json!(has_token(app)),
         "getNgrokAuthtokenCensored" => json!(censored_config(app)),
-        "isNgrokEnabled" => json!(
-            util::read_json(&settings(app))
-                .is_ok_and(|data| data["enabled"].as_bool() == Some(true))
-        ),
+        "isNgrokEnabled" => json!(enabled(app)),
         "setNgrokEnabled" => {
             let enabled = args[0]
                 .as_bool()
@@ -505,6 +518,48 @@ pub fn shutdown(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_sharing_requires_global_settings_and_honors_the_server_opt_out() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let server = temp.path().join("server");
+        fs::create_dir(&server)?;
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": server, "framework": "Vanilla", "version": "1.21"}))?;
+        let mut launches = 0;
+        share_if_enabled(&app, "test", || {
+            launches += 1;
+            Ok(())
+        })?;
+        util::write_json(&settings(&app), &json!({"enabled": true}))?;
+        share_if_enabled(&app, "test", || {
+            launches += 1;
+            Ok(())
+        })?;
+        assert_eq!(launches, 0);
+
+        let config = config(&app);
+        fs::create_dir_all(config.parent().unwrap())?;
+        fs::write(config, "authtoken: fixture_token")?;
+        share_if_enabled(&app, "test", || {
+            launches += 1;
+            Ok(())
+        })?;
+        assert_eq!(launches, 1);
+        app.patch_server("test", json!({"useNgrok": false}))?;
+        share_if_enabled(&app, "test", || {
+            launches += 1;
+            Ok(())
+        })?;
+        assert_eq!(launches, 1);
+        app.patch_server("test", json!({"useNgrok": true}))?;
+        share_if_enabled(&app, "test", || {
+            launches += 1;
+            Ok(())
+        })?;
+        assert_eq!(launches, 2);
+        Ok(())
+    }
 
     #[test]
     fn token_displays_only_the_trailing_suffix_and_never_appears_in_errors() {

@@ -15,9 +15,17 @@ use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const MANIFEST: &str = "manifest.json";
-const MAX_ENTRIES: usize = 20_000;
-const MAX_UNCOMPRESSED: u64 = 4 * 1024 * 1024 * 1024;
+const LIMITS: ArchiveLimits = ArchiveLimits {
+    entries: 250_000,
+    bytes: 128 * 1024 * 1024 * 1024,
+};
 const MAX_MANIFEST: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ArchiveLimits {
+    entries: usize,
+    bytes: u64,
+}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -48,10 +56,13 @@ impl ManifestServer {
 }
 
 pub(super) fn pick_archive() -> Result<Value> {
+    #[cfg(feature = "desktop")]
     let selected = rfd::FileDialog::new()
         .set_title("Select Server Export")
         .add_filter("ZIP archives", &["zip"])
         .pick_file();
+    #[cfg(not(feature = "desktop"))]
+    let selected = Option::<std::path::PathBuf>::None;
     Ok(match selected {
         Some(path) => json!({"success": true, "filePath": path}),
         None => json!({"success": false, "error": "No file selected"}),
@@ -77,9 +88,28 @@ fn path_name(name: &str, directory: bool) -> Result<Cow<'_, str>> {
 }
 
 fn unpack(path: &Path, destination: &Path) -> Result<ManifestServer> {
+    unpack_with_limits(path, destination, LIMITS)
+}
+
+fn parse_manifest(bytes: &[u8]) -> Result<ManifestServer> {
+    let manifest: Manifest = serde_json::from_slice(bytes).context("Invalid export manifest")?;
+    if let Some(jar) = &manifest.server.jar_file {
+        ensure!(
+            jar.is_empty() || files::valid_name(jar),
+            "Invalid server JAR filename in export manifest"
+        );
+    }
+    Ok(manifest.server)
+}
+
+fn unpack_with_limits(
+    path: &Path,
+    destination: &Path,
+    limits: ArchiveLimits,
+) -> Result<ManifestServer> {
     let mut zip = ZipArchive::new(File::open(path)?)?;
     ensure!(
-        zip.len() <= MAX_ENTRIES,
+        zip.len() <= limits.entries,
         "Import archive contains too many files"
     );
     let manifest = {
@@ -94,16 +124,24 @@ fn unpack(path: &Path, destination: &Path) -> Result<ManifestServer> {
         let mut bytes = Vec::with_capacity(size as usize);
         entry.take(size + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == size, "Invalid export manifest size");
-        let manifest: Manifest =
-            serde_json::from_slice(&bytes).context("Invalid export manifest")?;
-        if let Some(jar) = &manifest.server.jar_file {
-            ensure!(
-                jar.is_empty() || files::valid_name(jar),
-                "Invalid server JAR filename in export manifest"
-            );
-        }
-        manifest.server
+        parse_manifest(&bytes)?
     };
+    let mut budget = limits.bytes.min(util::available_space(destination)?);
+    for index in 0..zip.len() {
+        let entry = zip.by_index_data(index)?;
+        if entry
+            .name()
+            .context("Invalid filename in server export archive")?
+            .as_ref()
+            != MANIFEST
+        {
+            ensure!(
+                entry.size() <= budget,
+                "The import exceeds the archive size limit or available disk space."
+            );
+            budget -= entry.size();
+        }
+    }
     let mut total = 0;
     let mut seen = HashSet::with_capacity(zip.len());
     for index in 0..zip.len() {
@@ -137,18 +175,19 @@ fn unpack(path: &Path, destination: &Path) -> Result<ManifestServer> {
             );
             fs::create_dir_all(output)?;
         } else {
+            let mut entry = entry;
             let size = entry.size();
-            ensure!(
-                size <= MAX_UNCOMPRESSED - total,
-                "Import archive is too large"
-            );
+            ensure!(size <= limits.bytes - total, "Import archive is too large");
             fs::create_dir_all(output.parent().context("Invalid archive path")?)?;
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(output)?;
-            let written = io::copy(&mut entry.take(size + 1), &mut file)?;
-            ensure!(written == size, "Invalid uncompressed file size in archive");
+            let written = io::copy(&mut entry.by_ref().take(size), &mut file)?;
+            ensure!(
+                written == size && entry.read(&mut [0])? == 0,
+                "Invalid uncompressed file size in archive"
+            );
             total += written;
         }
     }
@@ -183,7 +222,7 @@ pub(super) fn import(app: &App, archive: &Path, custom_name: &str) -> Result<Val
 fn options(size: u64) -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
-        .large_file(size >= u32::MAX as u64)
+        .large_file(size >= u32::MAX as u64 / 2)
 }
 
 fn write_archive(
@@ -191,6 +230,7 @@ fn write_archive(
     output: &Path,
     staged: &mut NamedTempFile,
     record: &Value,
+    limits: ArchiveLimits,
 ) -> Result<()> {
     let mut manifest = json!({
         "version": "1.0", "exportedAt": util::now(), "server": {
@@ -201,10 +241,18 @@ fn write_archive(
     if let Some(jar) = record.get("jarFile") {
         manifest["server"]["jarFile"] = jar.clone();
     }
+    let manifest = serde_json::to_vec_pretty(&manifest)?;
+    ensure!(
+        manifest.len() as u64 <= MAX_MANIFEST,
+        "The server export manifest is too large."
+    );
+    parse_manifest(&manifest)?;
     let staged_path = staged.path().to_path_buf();
     let mut zip = ZipWriter::new(staged.as_file_mut());
     zip.start_file(MANIFEST, options(0))?;
-    serde_json::to_writer_pretty(&mut zip, &manifest)?;
+    zip.write_all(&manifest)?;
+    let mut seen = HashSet::from([MANIFEST.to_owned()]);
+    let mut remaining = limits.bytes;
     let entries = files::walk(root).filter_entry(|entry| {
         let excluded = entry.depth() == 1
             && entry.file_name().to_str().is_some_and(|name| {
@@ -218,6 +266,9 @@ fn write_archive(
     });
     for entry in entries {
         let entry = entry?;
+        if !entry.file_type().is_dir() && !entry.file_type().is_file() {
+            continue;
+        }
         let relative = entry.path().strip_prefix(root)?;
         let mut name = String::new();
         for component in relative.components() {
@@ -234,12 +285,24 @@ fn write_archive(
             }
             name.push_str(component);
         }
+        ensure!(
+            seen.len() < limits.entries,
+            "The server has too many files to export."
+        );
+        ensure!(
+            seen.insert(name.to_lowercase()),
+            "The server has conflicting filenames for export: {name}"
+        );
         if entry.file_type().is_dir() {
             zip.add_directory(name, options(0))?;
         } else if entry.file_type().is_file() {
-            let mut file = File::open(entry.path())?;
-            zip.start_file(name, options(file.metadata()?.len()))?;
-            io::copy(&mut file, &mut zip)?;
+            let file = File::open(entry.path())?;
+            let size = file.metadata()?.len();
+            ensure!(size <= remaining, "The server is too large to export.");
+            zip.start_file(name, options(size))?;
+            let written = io::copy(&mut file.take(remaining + 1), &mut zip)?;
+            ensure!(written <= remaining, "The server is too large to export.");
+            remaining -= written;
         }
     }
     zip.finish()?.flush()?;
@@ -268,6 +331,20 @@ fn default_destination(record: &Value) -> Result<(PathBuf, String)> {
 }
 
 pub(super) fn export(app: &App, id: &str, destination: Option<&Path>) -> Result<Value> {
+    export_with_limits(app, id, destination, LIMITS)
+}
+
+fn export_with_limits(
+    app: &App,
+    id: &str,
+    destination: Option<&Path>,
+    limits: ArchiveLimits,
+) -> Result<Value> {
+    let _operation = app.backups.begin_export(id)?;
+    ensure!(
+        !app.runtime.is_running(id),
+        "Stop the server before exporting it."
+    );
     let record = app.server(id)?;
     let server = Path::new(
         record["serverPath"]
@@ -297,7 +374,7 @@ pub(super) fn export(app: &App, id: &str, destination: Option<&Path>) -> Result<
         None => parent.join(format!("{name}-export.zip")),
     };
     let mut staged = NamedTempFile::new_in(&parent)?;
-    write_archive(&server, &output, &mut staged, &record)?;
+    write_archive(&server, &output, &mut staged, &record, limits)?;
     staged.as_file().sync_all()?;
     let result = if let Some(destination) = destination {
         staged.persist(&output).map_err(|error| error.error)?;
@@ -440,6 +517,47 @@ mod tests {
         assert!(app.call("importServer", &json!([archive, ""])).is_err());
         assert!(app.servers()?.is_empty());
         assert!(fs::read_dir(managed_root(temp.path())?)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn export_round_trips_at_both_limits_and_preserves_a_previous_zip_on_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        let world = root.join("world.dat");
+        fs::write(&world, b"1234")?;
+        let output = temp.path().join("export.zip");
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": root, "framework": "Vanilla", "version": "1.21", "ramMB": 1024}))?;
+        let limits = ArchiveLimits {
+            entries: 2,
+            bytes: 4,
+        };
+        export_with_limits(&app, "test", Some(&output), limits)?;
+        let previous = fs::read(&output)?;
+        let extracted = temp.path().join("extracted");
+        fs::create_dir(&extracted)?;
+        unpack_with_limits(&output, &extracted, limits)?;
+        assert_eq!(fs::read(extracted.join("world.dat"))?, b"1234");
+
+        fs::write(&world, b"12345")?;
+        assert!(
+            export_with_limits(&app, "test", Some(&output), limits)
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        assert_eq!(fs::read(&output)?, previous);
+        fs::write(&world, b"1234")?;
+        fs::create_dir(root.join("extra"))?;
+        assert!(
+            export_with_limits(&app, "test", Some(&output), limits)
+                .unwrap_err()
+                .to_string()
+                .contains("too many files")
+        );
+        assert_eq!(fs::read(&output)?, previous);
         Ok(())
     }
 }

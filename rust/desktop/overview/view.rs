@@ -28,6 +28,12 @@ impl Overview {
             )
             .child(
                 icon("export", "icons/download.svg", "Export as ZIP")
+                    .disabled(self.working || matches!(status, "Online" | "Starting" | "Stopping"))
+                    .tooltip(if matches!(status, "Online" | "Starting" | "Stopping") {
+                        "Stop the server before exporting."
+                    } else {
+                        "Export as ZIP"
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.export(w, cx))),
             )
             .when(active, |ui| {
@@ -77,7 +83,7 @@ impl Overview {
         let mut bar = row().gap_2().min_w_0();
         if let Some(address) = address {
             let hidden = design::addresses_hidden(cx) && !self.reveal;
-            bar = bar.child(address_chip(address, hidden, p));
+            bar = bar.child(address_chip(address, hidden, online && !sharing, p));
             if design::addresses_hidden(cx) {
                 bar = bar.child(
                     Button::new("reveal-address")
@@ -271,11 +277,16 @@ impl Render for Overview {
 /// The server address as a quiet chip; clicking copies it.
 /// The join address as a copy button; copying always gives the real address, even
 /// while it is masked on screen.
-fn address_chip(address: String, hidden: bool, p: Palette) -> Button {
+fn address_chip(address: String, hidden: bool, configured: bool, p: Palette) -> Button {
     let shown = if hidden {
         design::mask_address(&address)
     } else {
         address.clone()
+    };
+    let shown = if configured {
+        format!("Configured: {shown}")
+    } else {
+        shown
     };
     Button::new("copy-address")
         .ghost()
@@ -284,7 +295,11 @@ fn address_chip(address: String, hidden: bool, p: Palette) -> Button {
         .px_4()
         .bg(p.panel)
         .accessibility_label("Copy address")
-        .tooltip("Copy address")
+        .tooltip(if configured {
+            "Copy configured address. Port changes take effect after restart."
+        } else {
+            "Copy address"
+        })
         .child(
             row()
                 .gap_2()

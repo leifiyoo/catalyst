@@ -16,16 +16,21 @@ use crate::App;
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 pub(super) fn pick() -> Result<Value> {
+    #[cfg(feature = "desktop")]
     let path = rfd::FileDialog::new()
         .set_title("Choose a server icon")
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
         .pick_file();
+    #[cfg(not(feature = "desktop"))]
+    let path = Option::<std::path::PathBuf>::None;
     Ok(json!(path))
 }
 
 /// Crops the picture to a square, scales it to 64×64 and stores it for Minecraft and
 /// for the desktop.
 pub(super) fn set(app: &App, id: &str, source: &Path) -> Result<Value> {
+    let root = app.server_path(id)?;
+    let destination = super::files::target(&root, "server-icon.png", false)?;
     let size = fs::metadata(source)
         .context("Couldn't read that picture")?
         .len();
@@ -36,10 +41,14 @@ pub(super) fn set(app: &App, id: &str, source: &Path) -> Result<Value> {
         .decode()
         .context("That file isn't a picture Catalyst can read")?
         .resize_to_fill(64, 64, FilterType::Lanczos3);
-    let root = app.server_path(id)?;
+    let mut staged = tempfile::NamedTempFile::new_in(&root)?;
     picture
-        .save_with_format(root.join("server-icon.png"), ImageFormat::Png)
+        .write_to(staged.as_file_mut(), ImageFormat::Png)
         .context("Couldn't save the icon in the server folder")?;
+    staged
+        .persist(destination)
+        .map_err(|error| error.error)
+        .context("Couldn't replace the icon in the server folder")?;
 
     let record = app.server(id)?;
     let revision = record["iconRevision"]
@@ -78,5 +87,43 @@ fn remove_copies(folder: &Path, id: &str) {
         {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_an_icon_rejects_symbolic_links_and_replaces_regular_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": root, "framework": "Vanilla", "version": "1.21"}))?;
+        let source = temp.path().join("picture.png");
+        image::RgbImage::new(80, 90).save(&source)?;
+        let outside = temp.path().join("outside.dat");
+        fs::write(&outside, b"untouched")?;
+        let icon = root.join("server-icon.png");
+        #[cfg(unix)]
+        let link = std::os::unix::fs::symlink(&outside, &icon);
+        #[cfg(windows)]
+        let link = std::os::windows::fs::symlink_file(&outside, &icon);
+        match link {
+            Ok(()) => {
+                assert!(set(&app, "test", &source).is_err());
+                assert!(fs::symlink_metadata(&icon)?.is_symlink());
+                fs::remove_file(&icon)?;
+            }
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(1314) => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::hard_link(&outside, &icon)?;
+        set(&app, "test", &source)?;
+        assert_eq!(fs::read(outside)?, b"untouched");
+        let result = image::open(icon)?;
+        assert_eq!((result.width(), result.height()), (64, 64));
+        Ok(())
     }
 }

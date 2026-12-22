@@ -41,6 +41,14 @@ impl History {
         self.forward.clear();
     }
 
+    pub fn peek(&self, back: bool) -> Option<&Place> {
+        if back {
+            self.back.last()
+        } else {
+            self.forward.last()
+        }
+    }
+
     /// The place one step back (or forward), moving the current place the other way.
     pub fn step(&mut self, back: bool) -> Option<Place> {
         let (from, to) = if back {
@@ -57,5 +65,35 @@ impl History {
         }
         self.current = Some(place.clone());
         Some(place)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn cancelled_server_switch_keeps_the_history_step_available() {
+        let mut history = History::default();
+        let a = Place {
+            page: Page::Server,
+            server: Some("a".into()),
+            tab: Tab::Files,
+        };
+        let b = Place {
+            page: Page::Server,
+            server: Some("b".into()),
+            tab: Tab::Overview,
+        };
+        history.visit(a.clone());
+        history.visit(b.clone());
+
+        assert!(history.peek(true) == Some(&a));
+        assert!(history.current.as_ref() == Some(&b));
+        assert!(history.peek(false).is_none());
+        assert!(history.peek(true) == Some(&a));
+
+        assert!(history.step(true) == Some(a));
+        assert!(history.peek(false) == Some(&b));
     }
 }

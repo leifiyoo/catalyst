@@ -343,45 +343,112 @@ fn manifest(server: &Path) -> Result<(PathBuf, Vec<Value>)> {
     Ok((path, entries))
 }
 
+enum DownloadDigest<'a> {
+    Sha512(&'a str),
+    Sha1(&'a str),
+}
+
+impl<'a> DownloadDigest<'a> {
+    fn from_file(file: &'a Value) -> Result<Self> {
+        let hashes = &file["hashes"];
+        let (key, length) = if hashes.get("sha512").is_some() {
+            ("sha512", 128)
+        } else {
+            ("sha1", 40)
+        };
+        let expected = hashes[key]
+            .as_str()
+            .filter(|value| value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .with_context(|| format!("Modrinth did not provide a valid {key} download digest."))?;
+        Ok(if key == "sha512" {
+            Self::Sha512(expected)
+        } else {
+            Self::Sha1(expected)
+        })
+    }
+
+    fn copy(&self, input: impl Read, output: impl Write) -> Result<()> {
+        fn verify<D: Digest>(
+            mut input: impl Read,
+            mut output: impl Write,
+            expected: &str,
+        ) -> Result<()> {
+            let mut digest = D::new();
+            let mut buf = [0; 32 * 1024];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let bytes = &buf[..n];
+                digest.update(bytes);
+                output.write_all(bytes)?;
+            }
+            anyhow::ensure!(
+                hex::encode(digest.finalize()).eq_ignore_ascii_case(expected),
+                "The Modrinth download did not match its expected digest."
+            );
+            Ok(())
+        }
+        match self {
+            Self::Sha512(expected) => verify::<Sha512>(input, output, expected),
+            Self::Sha1(expected) => verify::<Sha1>(input, output, expected),
+        }
+    }
+}
+
 fn download(app: &App, file: &Value, dest: &Path) -> Result<()> {
+    let digest = DownloadDigest::from_file(file)?;
     let url = Url::parse(text(file, "url").context("Missing Modrinth download URL")?)?;
     let allowed = |url: &Url| {
         url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
     };
     anyhow::ensure!(allowed(&url), "Modrinth downloads must use HTTPS");
-    let mut response = app.http.get(url).send()?.error_for_status()?;
+    let response = app.http.get(url).send()?.error_for_status()?;
     anyhow::ensure!(allowed(response.url()), "Modrinth downloads must use HTTPS");
-    let expected1 = text(&file["hashes"], "sha1")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let expected512 = text(&file["hashes"], "sha512")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut sha1 = expected1.map(|_| Sha1::new());
-    let mut sha512 = expected512.map(|_| Sha512::new());
-    let mut output = fs::File::create(dest)?;
-    let mut buf = [0; 32 * 1024];
-    loop {
-        let n = response.read(&mut buf)?;
-        if n == 0 {
-            break;
+    digest.copy(response, fs::File::create(dest)?)
+}
+
+struct FileChange {
+    target: PathBuf,
+    staged: Option<PathBuf>,
+    tracked: bool,
+}
+
+impl FileChange {
+    fn remove(target: PathBuf) -> Self {
+        Self {
+            target,
+            staged: None,
+            tracked: true,
         }
-        let bytes = &buf[..n];
-        if let Some(digest) = &mut sha1 {
-            digest.update(bytes);
-        }
-        if let Some(digest) = &mut sha512 {
-            digest.update(bytes);
-        }
-        output.write_all(bytes)?;
     }
-    let mismatch = sha1.zip(expected1).is_some_and(|(digest, expected)| {
-        !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected)
-    }) || sha512.zip(expected512).is_some_and(|(digest, expected)| {
-        !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected)
-    });
-    anyhow::ensure!(!mismatch, "Download integrity check failed");
-    Ok(())
+}
+
+fn occupied(target: &Path, tracked: bool) -> Result<bool> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if !meta.is_file() => {
+            bail!(
+                "The Modrinth destination is not a regular file: {}.",
+                target.display()
+            );
+        }
+        Ok(_) if !tracked => {
+            bail!(
+                "A file already exists at {}. Move it before installing this project.",
+                target.display()
+            );
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
+    let mut path = tempfile::TempPath::try_from_path(from)?;
+    path.disable_cleanup(true);
+    path.persist_noclobber(to).map_err(|error| error.error)
 }
 
 struct Changes<'a> {
@@ -389,7 +456,7 @@ struct Changes<'a> {
     server: &'a Path,
     staging: tempfile::TempDir,
     entries: Vec<Value>,
-    files: Vec<(PathBuf, Option<PathBuf>)>,
+    files: Vec<FileChange>,
     visiting: HashSet<String>,
 }
 
@@ -414,28 +481,53 @@ impl<'a> Changes<'a> {
             if text(dependency, "dependency_type") != Some("required") {
                 continue;
             }
-            let Some(dep_id) = text(dependency, "project_id") else {
+            let pin = text(dependency, "version_id");
+            let pinned_version = match (text(dependency, "project_id"), pin) {
+                (None, Some(pin)) => Some(cached(self.app, endpoint(&["version", pin])?)?),
+                _ => None,
+            };
+            let Some(dep_id) = text(dependency, "project_id").or_else(|| {
+                pinned_version
+                    .as_deref()
+                    .and_then(|v| text(v, "project_id"))
+            }) else {
+                anyhow::ensure!(
+                    pin.is_none(),
+                    "Modrinth did not identify the project for a required dependency."
+                );
                 continue;
             };
-            if self.entries.iter().any(|entry| {
+            if let Some(entry) = self.entries.iter().find(|entry| {
                 text(entry, "projectId") == Some(dep_id)
                     && entry_path(self.server, entry).is_ok_and(|path| {
                         path.is_file()
-                            || self
-                                .files
-                                .iter()
-                                .any(|(target, stage)| *target == path && stage.is_some())
+                            || self.files.iter().any(|change| {
+                                same_path(&change.target, &path) && change.staged.is_some()
+                            })
                     })
             }) {
+                if let Some(pin) = pin
+                    && text(entry, "versionId") != Some(pin)
+                {
+                    let parent = text(request, "title").unwrap_or(id);
+                    let dependency = text(entry, "title").unwrap_or(dep_id);
+                    let installed = text(entry, "versionId").unwrap_or("unknown");
+                    bail!(
+                        "{parent} requires {dependency} version {pin}, but version {installed} is installed or queued. Select the required dependency version and try again."
+                    );
+                }
                 continue;
             }
-            let dep_version = find_version(
-                self.app,
-                dep_id,
-                text(dependency, "version_id"),
-                text(request, "loader"),
-                text(request, "gameVersion"),
-            )?;
+            let dep_version = match &pinned_version {
+                Some(version) => Arc::clone(version),
+                None => Arc::new(find_version(
+                    self.app,
+                    dep_id,
+                    pin,
+                    text(request, "loader"),
+                    text(request, "gameVersion"),
+                )?),
+            };
             let mut dep_request = mapped(
                 request,
                 &[
@@ -461,29 +553,42 @@ impl<'a> Changes<'a> {
             text(request, "projectType").context("Missing project type")?,
             name,
         )?;
-        for entry in &self.entries {
-            if text(entry, "projectId") != Some(id)
-                && entry_path(self.server, entry).is_ok_and(|path| same_path(&path, &target))
-            {
-                bail!("Another tracked project already uses {name}");
-            }
-        }
         let index = self
             .entries
             .iter()
             .position(|entry| text(entry, "projectId") == Some(id));
-        if let Some(i) = index {
-            let old = entry_path(self.server, &self.entries[i])?;
-            if !same_path(&old, &target) {
-                self.files.push((old, None));
-            }
+        let old = index
+            .map(|i| entry_path(self.server, &self.entries[i]))
+            .transpose()?;
+        let tracked = old.as_ref().is_some_and(|path| same_path(path, &target));
+        if occupied(&target, tracked)?
+            && self.entries.iter().any(|entry| {
+                text(entry, "projectId") != Some(id)
+                    && entry_path(self.server, entry).is_ok_and(|path| same_path(&path, &target))
+            })
+        {
+            bail!("Another tracked project already uses {name}.");
+        }
+        if self
+            .files
+            .iter()
+            .any(|change| same_path(&change.target, &target))
+        {
+            bail!("Another project in this install already uses {name}.");
+        }
+        if let Some(old) = old.filter(|_| !tracked) {
+            self.files.push(FileChange::remove(old));
         }
         let staged = self
             .staging
             .path()
             .join(format!("download-{}", self.files.len()));
         download(self.app, file, &staged)?;
-        self.files.push((target, Some(staged)));
+        self.files.push(FileChange {
+            target: target.clone(),
+            staged: Some(staged),
+            tracked,
+        });
         let mut entry = mapped(
             request,
             &[
@@ -504,6 +609,10 @@ impl<'a> Changes<'a> {
         } else {
             self.entries.push(entry.clone());
         }
+        self.entries.retain(|entry| {
+            text(entry, "projectId") == Some(id)
+                || !entry_path(self.server, entry).is_ok_and(|path| same_path(&path, &target))
+        });
         self.visiting.remove(id);
         Ok(entry)
     }
@@ -511,24 +620,27 @@ impl<'a> Changes<'a> {
     fn commit(self, manifest: &Path) -> Result<()> {
         let mut applied = Vec::new();
         let result: Result<()> = (|| {
-            for (i, (target, staged)) in self.files.iter().enumerate() {
-                let backup = self.staging.path().join(format!("backup-{i}"));
-                let saved = match fs::symlink_metadata(target) {
-                    Ok(meta) if meta.is_file() => {
-                        fs::rename(target, &backup)?;
-                        Some(backup)
-                    }
-                    Ok(_) => bail!(
-                        "Modrinth destination is not a regular file: {}",
-                        target.display()
-                    ),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                    Err(err) => return Err(err.into()),
+            for (i, change) in self.files.iter().enumerate() {
+                let target = &change.target;
+                let saved = if occupied(target, change.tracked)? {
+                    let backup = self.staging.path().join(format!("backup-{i}"));
+                    fs::rename(target, &backup)?;
+                    Some(backup)
+                } else {
+                    None
                 };
                 applied.push((target, saved, false));
-                if let Some(staged) = staged {
+                if let Some(staged) = &change.staged {
                     fs::create_dir_all(target.parent().context("Missing install directory")?)?;
-                    fs::rename(staged, target)?;
+                    match rename_noclobber(staged, target) {
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            bail!(
+                                "A file already exists at {}. Move it before installing this project.",
+                                target.display()
+                            );
+                        }
+                        result => result?,
+                    }
                     applied.last_mut().unwrap().2 = true;
                 }
             }
@@ -538,7 +650,8 @@ impl<'a> Changes<'a> {
             let mut rollback_error = None;
             for (target, saved, installed) in applied.into_iter().rev() {
                 let rollback: io::Result<()> = match saved {
-                    Some(saved) => fs::rename(saved, target),
+                    Some(saved) if installed => fs::rename(saved, target),
+                    Some(saved) => rename_noclobber(&saved, target),
                     None if installed => fs::remove_file(target),
                     None => Ok(()),
                 };
@@ -627,7 +740,7 @@ fn remove(app: &App, server: &Path, id: &str) -> Result<Value> {
         .any(|entry| entry_path(server, entry).is_ok_and(|p| same_path(&p, &target)));
     let mut changes = Changes::new(app, server, entries)?;
     if !shared {
-        changes.files.push((target, None));
+        changes.files.push(FileChange::remove(target));
     }
     changes.commit(&path)?;
     Ok(json!({"success": true}))
@@ -703,6 +816,143 @@ mod tests {
                 (None, None),
             ]
         );
+    }
+
+    #[test]
+    fn install_keeps_untracked_files_even_if_they_appear_after_staging() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        let target = root.path().join("plugins/demo.jar");
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(&target, b"manually installed")?;
+        let (manifest, _) = manifest(root.path())?;
+        util::write_json(&manifest, &json!([]))?;
+
+        let request = json!({"projectId": "demo", "projectType": "plugin"});
+        let version = json!({"id": "v1", "files": [{"filename": "demo.jar"}]});
+        let mut changes = Changes::new(&app, root.path(), Vec::new())?;
+        let error = changes.stage(&request, &version).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+
+        fs::remove_file(&target)?;
+        let staged = changes.staging.path().join("staged.jar");
+        fs::write(&staged, b"downloaded")?;
+        assert!(!occupied(&target, false)?);
+        fs::write(&target, b"manually installed")?;
+        changes.files.push(FileChange {
+            target: target.clone(),
+            staged: Some(staged),
+            tracked: false,
+        });
+        assert!(
+            changes
+                .commit(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
+        );
+        assert_eq!(fs::read(&target)?, b"manually installed");
+        assert_eq!(util::read_json(&manifest)?, json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_replaces_tracked_files_and_reinstalls_missing_ones() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        let target = root.path().join("plugins/demo.jar");
+        let (manifest, _) = manifest(root.path())?;
+        fs::create_dir_all(target.parent().unwrap())?;
+        for old in [Some(b"previous".as_slice()), None] {
+            if let Some(old) = old {
+                fs::write(&target, old)?;
+            }
+            let entry = json!({"projectId": "demo", "projectType": "plugin", "fileName": "demo.jar", "versionId": "v2"});
+            let mut changes = Changes::new(&app, root.path(), vec![entry.clone()])?;
+            let staged = changes.staging.path().join("staged.jar");
+            fs::write(&staged, b"updated")?;
+            changes.files.push(FileChange {
+                target: target.clone(),
+                staged: Some(staged),
+                tracked: true,
+            });
+            changes.commit(&manifest)?;
+            assert_eq!(fs::read(&target)?, b"updated");
+            assert_eq!(util::read_json(&manifest)?, json!([entry]));
+            fs::remove_file(&target)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requires_and_verifies_a_supported_download_digest() -> Result<()> {
+        let bytes = b"fixture jar";
+        let sha1 = hex::encode(Sha1::digest(bytes));
+        let sha512 = hex::encode(Sha512::digest(bytes));
+        for hashes in [
+            json!({}),
+            json!({"sha1": ""}),
+            json!({"sha1": "x".repeat(40)}),
+            json!({"sha512": "f".repeat(127)}),
+            json!({"sha512": "", "sha1": sha1}),
+            json!({"sha512": null, "sha1": sha1}),
+        ] {
+            assert!(
+                DownloadDigest::from_file(&json!({"hashes": hashes})).is_err(),
+                "{hashes}"
+            );
+        }
+        for hashes in [
+            json!({"sha512": sha512.to_uppercase(), "sha1": sha1}),
+            json!({"sha1": sha1}),
+        ] {
+            let file = json!({"hashes": hashes});
+            let digest = DownloadDigest::from_file(&file)?;
+            let mut output = Vec::new();
+            digest.copy(bytes.as_slice(), &mut output)?;
+            assert_eq!(output, bytes);
+            assert!(digest.copy(b"wrong bytes".as_slice(), io::sink()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_and_staged_dependencies_must_match_required_pins() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::new(root.path())?;
+        let target = root.path().join("plugins/dep.jar");
+        let (manifest, _) = manifest(root.path())?;
+        fs::create_dir_all(target.parent().unwrap())?;
+        let entries = vec![
+            json!({"projectId": "dep", "projectType": "plugin", "fileName": "dep.jar", "versionId": "v1"}),
+        ];
+        util::write_json(&manifest, &json!(entries))?;
+        let request = json!({"projectId": "parent", "projectType": "plugin"});
+        let version = json!({"dependencies": [
+            {"dependency_type": "required", "project_id": "dep", "version_id": "v2"}
+        ]});
+        for staged in [false, true] {
+            let mut changes = Changes::new(&app, root.path(), entries.clone())?;
+            if staged {
+                changes.files.push(FileChange {
+                    target: target.clone(),
+                    staged: Some(changes.staging.path().join("staged.jar")),
+                    tracked: false,
+                });
+            } else {
+                fs::write(&target, b"installed dependency")?;
+            }
+            let error = changes.stage(&request, &version).unwrap_err().to_string();
+            assert!(error.contains("requires dep version v2"), "{error}");
+            assert!(error.contains("version v1"), "{error}");
+            assert_eq!(util::read_json(&manifest)?, json!(entries));
+            assert!(!root.path().join("plugins/parent.jar").exists());
+            if !staged {
+                assert_eq!(fs::read(&target)?, b"installed dependency");
+                fs::remove_file(&target)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

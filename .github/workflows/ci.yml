@@ -25,3 +25,29 @@ jobs:
 
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
+
+  terminal:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: cargo test --locked --no-default-features
+
+      - name: Lint
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Build the terminal app
+        run: cargo build --locked --release --no-default-features --bin catalyst-tui
+
+      - name: Check release scripts
+        run: |
+          node --check npm/catalyst-mc/bin/catalyst.js
+          node --check npm/pack.mjs
+          sh -n scripts/install.sh
+          node --test npm/release.test.mjs

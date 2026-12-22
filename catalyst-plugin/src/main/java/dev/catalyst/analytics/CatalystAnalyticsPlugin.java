@@ -5,6 +5,7 @@ import dev.catalyst.analytics.command.AnalyticsCommand;
 import dev.catalyst.analytics.data.DataManager;
 import dev.catalyst.analytics.listener.*;
 import org.bukkit.Bukkit;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
@@ -117,12 +118,18 @@ public class CatalystAnalyticsPlugin extends JavaPlugin {
      * Check if a tracking feature is enabled, supporting both new and legacy config keys.
      */
     public boolean isTrackingEnabled(String newKey, String legacyKey) {
-        // New tracking.* keys take priority
-        if (getConfig().contains("tracking." + newKey)) {
-            return getConfig().getBoolean("tracking." + newKey, true);
+        return isTrackingEnabled(getConfig(), newKey, legacyKey);
+    }
+
+    public static boolean isTrackingEnabled(ConfigurationSection config, String newKey, String legacyKey) {
+        String key = "tracking." + newKey;
+        if (config.contains(key, true)) {
+            return config.getBoolean(key, true);
         }
-        // Fall back to legacy stats.* keys
-        return getConfig().getBoolean(legacyKey, true);
+        if (config.contains(legacyKey, true)) {
+            return config.getBoolean(legacyKey, true);
+        }
+        return config.contains(key) ? config.getBoolean(key) : config.getBoolean(legacyKey, true);
     }
 
     public static CatalystAnalyticsPlugin getInstance() {

@@ -15,14 +15,21 @@ use archive::{BackupEntry, Kind};
 
 #[derive(Default)]
 pub struct Backups {
-    activities: Mutex<HashMap<String, Activity>>,
+    activities: Mutex<Activities>,
     changed: Condvar,
     scheduler: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Activities {
+    closing: bool,
+    servers: HashMap<String, Activity>,
 }
 
 enum Activity {
     Starting,
     Deleting,
+    Exporting,
     Backup(Option<Status>),
     Restore(Option<Status>),
 }
@@ -58,14 +65,35 @@ pub struct Operation<'a> {
 
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        let ended = self.backups.activities.lock().unwrap().remove(self.id);
-        if matches!(ended, Some(Activity::Backup(_))) {
+        let ended = self
+            .backups
+            .activities
+            .lock()
+            .unwrap()
+            .servers
+            .remove(self.id);
+        if matches!(ended, Some(Activity::Backup(_) | Activity::Restore(_))) {
             self.backups.changed.notify_all();
         }
     }
 }
 
 impl Backups {
+    pub fn shutdown(&self) {
+        let mut activities = self.activities.lock().unwrap();
+        activities.closing = true;
+        drop(
+            self.changed
+                .wait_while(activities, |active| {
+                    active
+                        .servers
+                        .values()
+                        .any(|activity| matches!(activity, Activity::Restore(_)))
+                })
+                .unwrap(),
+        );
+    }
+
     pub fn begin_start<'a>(&'a self, id: &'a str) -> Result<Operation<'a>> {
         self.begin(id, Activity::Starting)
     }
@@ -74,7 +102,7 @@ impl Backups {
         let activities = self
             .changed
             .wait_while(self.activities.lock().unwrap(), |active| {
-                matches!(active.get(id), Some(Activity::Backup(_)))
+                matches!(active.servers.get(id), Some(Activity::Backup(_)))
             })
             .unwrap();
         self.reserve(id, Activity::Starting, activities)
@@ -82,6 +110,10 @@ impl Backups {
 
     pub fn begin_delete<'a>(&'a self, id: &'a str) -> Result<Operation<'a>> {
         self.begin(id, Activity::Deleting)
+    }
+
+    pub fn begin_export<'a>(&'a self, id: &'a str) -> Result<Operation<'a>> {
+        self.begin(id, Activity::Exporting)
     }
 
     fn begin<'a>(&'a self, id: &'a str, activity: Activity) -> Result<Operation<'a>> {
@@ -92,24 +124,29 @@ impl Backups {
         &'a self,
         id: &'a str,
         activity: Activity,
-        mut activities: MutexGuard<'_, HashMap<String, Activity>>,
+        mut activities: MutexGuard<'_, Activities>,
     ) -> Result<Operation<'a>> {
-        if let Some(active) = activities.get(id) {
+        ensure!(
+            !activities.closing || !matches!(activity, Activity::Restore(_)),
+            "Catalyst is shutting down"
+        );
+        if let Some(active) = activities.servers.get(id) {
             bail!(match active {
                 Activity::Starting => "The server is starting",
                 Activity::Deleting => "The server is being deleted",
+                Activity::Exporting => "The server is being exported",
                 Activity::Backup(_) => "A backup is already in progress for this server",
                 Activity::Restore(_) => "A backup is being restored for this server",
             });
         }
-        activities.insert(id.to_owned(), activity);
+        activities.servers.insert(id.to_owned(), activity);
         Ok(Operation { backups: self, id })
     }
 
     fn check_cancelled(&self, id: &str) -> Result<()> {
         let activities = self.activities.lock().unwrap();
         ensure!(
-            !activities[id].status().unwrap().cancelled,
+            !activities.servers[id].status().unwrap().cancelled,
             "Backup cancelled"
         );
         Ok(())
@@ -125,6 +162,7 @@ fn backup_progress(
 ) -> Result<()> {
     let mut activities = app.backups.activities.lock().unwrap();
     let status = activities
+        .servers
         .get_mut(id)
         .unwrap()
         .status_slot()
@@ -147,7 +185,8 @@ fn backup_progress(
 
 fn cancel_backup(app: &App, id: &str) -> bool {
     let mut activities = app.backups.activities.lock().unwrap();
-    let Some(activity @ (Activity::Backup(_) | Activity::Restore(_))) = activities.get_mut(id)
+    let Some(activity @ (Activity::Backup(_) | Activity::Restore(_))) =
+        activities.servers.get_mut(id)
     else {
         return false;
     };
@@ -166,7 +205,7 @@ fn cancel_backup(app: &App, id: &str) -> bool {
 
 fn backup_status(app: &App, id: &str) -> Value {
     let activities = app.backups.activities.lock().unwrap();
-    let Some(status) = activities.get(id).and_then(Activity::status) else {
+    let Some(status) = activities.servers.get(id).and_then(Activity::status) else {
         return Value::Null;
     };
     let mut payload = json!({
@@ -192,7 +231,7 @@ fn backup(
 ) -> Result<Value> {
     {
         let mut activities = app.backups.activities.lock().unwrap();
-        *activities.get_mut(id).unwrap().status_slot() = Some(Status {
+        *activities.servers.get_mut(id).unwrap().status_slot() = Some(Status {
             percent: 0,
             stage: "calculating",
             files: None,
@@ -245,6 +284,7 @@ fn backup(
     // Serialize the final rename against cancellation so a cancelled archive is never published.
     let mut activities = app.backups.activities.lock().unwrap();
     let status = activities
+        .servers
         .get_mut(id)
         .unwrap()
         .status_slot()
@@ -287,7 +327,7 @@ fn delete(app: &App, id: &str, filename: &str) -> Result<Value> {
     let activities = app.backups.activities.lock().unwrap();
     ensure!(
         !matches!(
-            activities.get(id),
+            activities.servers.get(id),
             Some(Activity::Restore(_) | Activity::Deleting)
         ),
         "A backup or server deletion is in progress"
@@ -328,7 +368,11 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
         "isBackupInProgress" => {
             let activities = app.backups.activities.lock().unwrap();
             return Ok(json!(
-                activities.get(id).and_then(Activity::status).is_some()
+                activities
+                    .servers
+                    .get(id)
+                    .and_then(Activity::status)
+                    .is_some()
             ));
         }
         "deleteBackup" => delete(app, id, util::arg(args, 1)?),
@@ -426,5 +470,122 @@ mod tests {
         drop(restore);
         let _start = backups.begin_start("one").unwrap();
         assert!(backups.begin("one", Activity::Restore(None)).is_err());
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_restore_and_refuses_new_restores() -> Result<()> {
+        use std::{
+            fs,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let operation = app.backups.begin("one", Activity::Restore(None))?;
+        let live = temp.path().join("live.dat");
+        let previous = temp.path().join("previous.dat");
+        fs::write(&live, b"before")?;
+        fs::rename(&live, &previous)?;
+        let (done, finished) = mpsc::channel();
+        let closing = Arc::clone(&app);
+        let shutdown = thread::spawn(move || {
+            closing.shutdown();
+            let _ = done.send(());
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !app.backups.activities.lock().unwrap().closing {
+            ensure!(Instant::now() < until, "Shutdown did not start.");
+            thread::yield_now();
+        }
+        let refused = app.call("restoreBackup", &json!(["another", "backup.zip"]))?;
+        assert_eq!(refused["error"], "Catalyst is shutting down");
+        assert!(matches!(
+            finished.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        fs::rename(previous, &live)?;
+        drop(operation);
+        finished.recv_timeout(Duration::from_secs(5))?;
+        shutdown.join().unwrap();
+        assert_eq!(fs::read(live)?, b"before");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_keeps_backup_history_and_respects_the_volumes_case_rules() -> Result<()> {
+        use std::fs;
+
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let root = temp.path().join("server");
+        let capitalized = root.join("Backups");
+        fs::create_dir_all(&capitalized)?;
+        let lowercase = root.join("backups");
+        let distinct = !lowercase.is_dir();
+        fs::create_dir_all(&lowercase)?;
+        fs::write(lowercase.join("older.zip"), b"old archive")?;
+        if distinct {
+            fs::write(capitalized.join("world.dat"), b"ordinary server data")?;
+        }
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": root, "framework": "Vanilla", "version": "1.21"}))?;
+        let result = manual(&app, "test", Some("Source"))?;
+        let filename = result["backup"]["filename"].as_str().unwrap();
+        let source = fs::read(lowercase.join(filename))?;
+        let zip = zip::ZipArchive::new(std::io::Cursor::new(&source))?;
+        assert_eq!(zip.len(), usize::from(distinct));
+        if distinct {
+            fs::write(capitalized.join("world.dat"), b"changed")?;
+        }
+        restore(&app, "test", filename)?;
+        assert_eq!(fs::read(lowercase.join(filename))?, source);
+        assert_eq!(fs::read(lowercase.join("older.zip"))?, b"old archive");
+        assert_eq!(archive::list(&root)?.len(), 3);
+        if distinct {
+            assert_eq!(
+                fs::read(capitalized.join("world.dat"))?,
+                b"ordinary server data"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_prevents_a_backup_and_restore() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir()?;
+        let app = App::new(temp.path())?;
+        let root = temp.path().join("server");
+        fs::create_dir(&root)?;
+        app.insert_server(json!({"id": "test", "name": "Test", "serverPath": root, "framework": "Vanilla", "version": "1.21"}))?;
+        fs::write(root.join("level.dat"), b"old world")?;
+        let original = manual(&app, "test", Some("Source"))?;
+        let filename = original["backup"]["filename"].as_str().unwrap();
+        fs::write(root.join("level.dat"), b"current world")?;
+        let blocked = root.join("unreadable");
+        fs::create_dir(&blocked)?;
+        fs::write(blocked.join("secret.dat"), b"keep")?;
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
+        let (backup, restored) = if fs::read_dir(&blocked).is_err() {
+            (manual(&app, "test", None), restore(&app, "test", filename))
+        } else {
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+            return Ok(());
+        };
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+        assert!(backup.is_err());
+        assert!(
+            restored
+                .unwrap_err()
+                .to_string()
+                .contains("pre-restore safety backup")
+        );
+        assert_eq!(archive::list(&root)?.len(), 1);
+        assert_eq!(fs::read(root.join("level.dat"))?, b"current world");
+        assert_eq!(fs::read(blocked.join("secret.dat"))?, b"keep");
+        Ok(())
     }
 }

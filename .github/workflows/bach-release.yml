@@ -1,12 +1,13 @@
 # One button releases your app: it raises the version everywhere it is
 # written (bach.toml and Cargo.toml), builds
-# the app and its Setup.exe, tags the release and publishes it on GitHub, so
-# the installed apps update themselves.
+# desktop and terminal apps, then publishes the installer, update feed and
+# terminal downloads together on GitHub. It also publishes catalyst-mc to
+# npm (needs the NPM_TOKEN secret).
 #
 # Start it on GitHub under Actions > Release > Run workflow, or from a terminal:
 #
 #   gh workflow run bach-release.yml -f bump=minor
-#   gh workflow run bach-release.yml -f version=2.0.0
+#   gh workflow run bach-release.yml -f version=2.1.0
 #   gh workflow run bach-release.yml -f bump=patch -f prerelease=true
 #   gh workflow run bach-release.yml -f bump=patch -f dry_run=true
 #
@@ -24,7 +25,7 @@ on:
         options: [patch, minor, major, current]
         default: patch
       version:
-        description: Or an exact version, like 2.0.0 (overrides the bump)
+        description: Or an exact version, like 2.1.0 (overrides the bump)
         type: string
         required: false
       notes:
@@ -43,13 +44,17 @@ on:
         description: Make it GitHub's latest release (turn off for a fix to an older line)
         type: boolean
         default: true
+      npm_release_tag:
+        description: Publish npm packages from this existing GitHub release tag only
+        type: string
+        required: false
       dry_run:
         description: Build everything, but don't commit, tag or publish
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 # One release at a time; a second one waits for the first.
 concurrency:
@@ -58,9 +63,12 @@ concurrency:
 
 jobs:
   release:
-    name: Build and release
+    name: Build and verify the Windows installer
+    if: ${{ inputs.npm_release_tag == '' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out the branch with its tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,7 +107,7 @@ jobs:
           cargo test --locked
           cargo build --locked --release
           mkdir -p dist/native
-          cp target/release/catalyst.exe build/catalyst.bach-managed dist/native/
+          cp target/release/catalyst.exe build/catalyst.bach-managed LICENSE dist/native/
 
       - name: Build the installer and update feed
         id: bach
@@ -112,7 +120,6 @@ jobs:
           args: --strict
 
       - name: Verify the installer and feed
-        id: artifacts
         shell: bash
         env:
           SETUP: ${{ steps.bach.outputs.setup }}
@@ -130,14 +137,171 @@ jobs:
             echo "::error::The update feed does not match the installer or release URL."
             exit 1
           fi
-          echo "setup=$(cygpath -m "$setup")" >> "$GITHUB_OUTPUT"
-          echo "feed=$(cygpath -m "$feed")" >> "$GITHUB_OUTPUT"
+          mkdir -p release-installer
+          cp "$setup" "$feed" release-installer/
+
+      - name: Keep the verified installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ steps.version.outputs.version }}
+          path: release-installer
+          if-no-files-found: error
+
+      - name: Keep the versioned manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: versioned-manifests
+          path: |
+            Cargo.toml
+            Cargo.lock
+            bach.toml
+          if-no-files-found: error
+
+  terminal:
+    name: Terminal app (${{ matrix.platform }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { platform: darwin-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { platform: darwin-x64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { platform: win32-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - name: Check out the requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Apply the installer version
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: versioned-manifests
+
+      - name: Install the musl C toolchain
+        if: ${{ contains(matrix.target, 'musl') }}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build catalyst-tui
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.release.outputs.version }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --no-default-features --bin catalyst-tui --target "$TARGET"
+          exe=catalyst-tui
+          if [ "$PLATFORM" = win32-x64 ]; then exe=catalyst-tui.exe; fi
+          mkdir -p "out/$PLATFORM"
+          cp "target/$TARGET/release/$exe" "out/$PLATFORM/"
+          test "$("out/$PLATFORM/$exe" --version)" = "Catalyst $VERSION"
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            if readelf -l "out/$PLATFORM/$exe" | grep 'INTERP'; then
+              echo "::error::The Linux binary uses a dynamic loader."
+              exit 1
+            fi
+          fi
+
+      - name: Keep the executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terminal-${{ matrix.platform }}
+          path: out
+          if-no-files-found: error
+
+  publish-release:
+    name: Package the terminal app and publish the GitHub release
+    needs: [release, terminal]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Collect the executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: terminal-*
+          path: binaries
+          merge-multiple: true
+
+      - name: Pack the downloads
+        shell: bash
+        run: |
+          mkdir -p downloads
+          for folder in binaries/*/; do
+            platform=$(basename "$folder")
+            stage=$(mktemp -d)
+            cp LICENSE "$stage/"
+            if [ "$platform" = win32-x64 ]; then
+              cp "$folder/catalyst-tui.exe" "$stage/catalyst.exe"
+              (cd "$stage" && zip -q "$OLDPWD/downloads/catalyst-$platform.zip" catalyst.exe LICENSE)
+            else
+              install -m 755 "$folder/catalyst-tui" "$stage/catalyst"
+              tar -czf "downloads/catalyst-$platform.tar.gz" -C "$stage" catalyst LICENSE
+            fi
+          done
+          cp scripts/install.sh downloads/install.sh
+          (cd downloads && sha256sum -- * > SHA256SUMS)
+          cat downloads/SHA256SUMS
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Build the npm packages
+        shell: bash
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          node npm/pack.mjs "$VERSION" binaries npm-out
+          mkdir -p npm-tarballs
+          for package in npm-out/*/; do (cd "$package" && npm pack --pack-destination "$GITHUB_WORKSPACE/npm-tarballs"); done
+
+      - name: Keep the npm tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs-${{ needs.release.outputs.version }}
+          path: npm-tarballs
+          if-no-files-found: error
+
+      - name: Collect the versioned manifests
+        if: ${{ !inputs.dry_run }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: versioned-manifests
+
+      - name: Collect the installer and feed
+        if: ${{ !inputs.dry_run }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-${{ needs.release.outputs.version }}
+          path: installer
 
       - name: Commit the release
         if: ${{ !inputs.dry_run }}
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -154,7 +318,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.ref_name }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
           # The token goes in a one-off header, never into .git/config or a URL.
           basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
@@ -163,15 +327,13 @@ jobs:
             exit 1
           fi
 
-      - name: Publish the verified installer and feed
+      - name: Publish the installer, feed and terminal downloads
         if: ${{ !inputs.dry_run }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          SETUP: ${{ steps.artifacts.outputs.setup }}
-          FEED: ${{ steps.artifacts.outputs.feed }}
-          PRERELEASE: ${{ inputs.prerelease || contains(steps.version.outputs.version, '-') }}
+          VERSION: ${{ needs.release.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease || contains(needs.release.outputs.version, '-') }}
           DRAFT: ${{ inputs.draft }}
           LATEST: ${{ inputs.latest }}
           NOTES: ${{ inputs.notes }}
@@ -181,24 +343,88 @@ jobs:
           if [ "$DRAFT" = true ]; then flags+=(--draft); fi
           if [ "$PRERELEASE" = false ] && [ "$DRAFT" = false ]; then flags+=("--latest=$LATEST"); fi
           if [ -n "$NOTES" ]; then flags+=(--notes "$NOTES"); else flags+=(--generate-notes); fi
-          gh release create "v$VERSION" "$SETUP" "$FEED" "${flags[@]}"
-
-      - name: Keep the dry run's installer
-        if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: installer-${{ steps.version.outputs.version }}
-          path: |
-            ${{ steps.artifacts.outputs.setup }}
-            ${{ steps.artifacts.outputs.feed }}
+          gh release create "v$VERSION" installer/* downloads/* npm-tarballs/*.tgz "${flags[@]}"
 
       - name: Take the tag back if publishing failed
         if: ${{ failure() && steps.push.outcome == 'success' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
           basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" push origin ":refs/tags/v$VERSION" || true
-          echo "::warning::The release failed, so the tag v$VERSION was removed. The version files on the branch already say $VERSION: run the workflow again with bump=current to retry."
+          echo "::warning::Publishing failed. Check the release and tag before retrying with bump=current."
+
+      - name: Keep the dry run's downloads
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terminal-downloads-${{ needs.release.outputs.version }}
+          path: downloads
+
+  publish-npm:
+    name: Publish the terminal app to npm
+    needs: [release, publish-release]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run && (inputs.npm_release_tag != '' ||
+      (!inputs.draft && needs.publish-release.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Publish to npm
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.npm_release_tag || format('v{0}', needs.release.outputs.version) }}
+          NPM_ONLY: ${{ inputs.npm_release_tag != '' }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            if [ "$NPM_ONLY" = true ]; then
+              echo "::error::Set the NPM_TOKEN secret before publishing to npm."
+              exit 1
+            fi
+            echo "::warning::NPM_TOKEN isn't set, so catalyst-mc wasn't published to npm."
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Enter a release tag like v2.1.0."
+            exit 1
+          fi
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)
+          if jq -e .isDraft <<< "$release" >/dev/null; then
+            echo "::error::Publish the GitHub draft before publishing to npm."
+            exit 1
+          fi
+          VERSION=${RELEASE_TAG#v}
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir npm-tarballs --pattern "catalyst-mc*-$VERSION.tgz"
+
+          tag=latest
+          if [ "$LATEST" = false ]; then tag=backport; fi
+          if jq -e .isPrerelease <<< "$release" >/dev/null; then tag=next; fi
+          packages=(catalyst-mc-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64} catalyst-mc)
+          for name in "${packages[@]}"; do
+            file="npm-tarballs/$name-$VERSION.tgz"
+            if ! tar -xOzf "$file" package/package.json | jq -e --arg name "$name" --arg version "$VERSION" '.name == $name and .version == $version' >/dev/null; then
+              echo "::error::The GitHub release needs a valid $name-$VERSION.tgz asset."
+              exit 1
+            fi
+          done
+          for name in "${packages[@]}"; do
+            if [ "$(npm view "$name@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "$name@$VERSION is already on npm."
+            else
+              npm publish "npm-tarballs/$name-$VERSION.tgz" --access public --provenance --tag "$tag"
+            fi
+          done

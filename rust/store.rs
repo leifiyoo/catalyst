@@ -568,8 +568,14 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
     let id = util::arg(args, 0)?;
     match action {
         "deleteServer" => return delete_server(app, id),
-        "setServerIcon" => return icon::set(app, id, Path::new(util::arg(args, 1)?)),
-        "clearServerIcon" => return icon::clear(app, id),
+        "setServerIcon" | "clearServerIcon" => {
+            let _editing = app.file_edits.lock().unwrap();
+            return if action == "setServerIcon" {
+                icon::set(app, id, Path::new(util::arg(args, 1)?))
+            } else {
+                icon::clear(app, id)
+            };
+        }
         "updateServerSettings" => update_settings(app, id, &args[1])?,
         "acceptEula" => {
             amend(app, id, |record| {
@@ -593,11 +599,7 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
         }
         "exportServer" => return archive::export(app, id, args[1].as_str().map(Path::new)),
         "getServerProperties" => {
-            return Ok(Value::Array(
-                app.server_path(id)
-                    .ok()
-                    .map_or_else(Vec::new, |path| files::properties(&path)),
-            ));
+            return Ok(Value::Array(files::properties(&app.server_path(id)?)?));
         }
         "saveServerProperties" => {
             amend(app, id, |record| {
@@ -616,11 +618,10 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
             })?;
         }
         "getWhitelist" | "getBanlist" => {
-            return Ok(Value::Array(
-                app.server_path(id).ok().map_or_else(Vec::new, |path| {
-                    files::players(&path, action == "getBanlist")
-                }),
-            ));
+            return Ok(Value::Array(files::players(
+                &app.server_path(id)?,
+                action == "getBanlist",
+            )?));
         }
         "saveWhitelist" | "saveBanlist" => {
             files::save_players(&app.server_path(id)?, &args[1], action == "saveBanlist")?
@@ -632,9 +633,16 @@ pub fn call(app: &Arc<App>, action: &str, args: &Value) -> Result<Value> {
                 }),
             ));
         }
-        "readServerFile" | "writeServerFile" | "deleteServerFile" | "renameServerFile"
-        | "copyServerFile" => {
-            return files::edit(&app.server_path(id)?, action, util::arg(args, 1)?, &args[2]);
+        "readServerFile" | "createServerFile" | "writeServerFile" | "deleteServerFile"
+        | "renameServerFile" | "copyServerFile" => {
+            let _editing = app.file_edits.lock().unwrap();
+            return files::edit(
+                &app.server_path(id)?,
+                action,
+                util::arg(args, 1)?,
+                &args[2],
+                &args[3],
+            );
         }
         _ => bail!("Unknown server registry action: {action}"),
     }

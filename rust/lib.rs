@@ -24,6 +24,7 @@ pub struct App {
     backups: backups::Backups,
     ngrok: ngrok::Ngrok,
     store: Mutex<()>,
+    file_edits: Mutex<()>,
     events: Mutex<HashMap<String, (u64, Value)>>,
     updates: updates::Updates,
 }
@@ -57,6 +58,7 @@ impl App {
             backups: Default::default(),
             ngrok: Default::default(),
             store: Default::default(),
+            file_edits: Default::default(),
             events: Default::default(),
             updates: Default::default(),
         }))
@@ -134,35 +136,7 @@ impl App {
         if started["success"].as_bool() != Some(true) {
             return Ok(started);
         }
-        let sharing = || -> Result<()> {
-            if ngrok::call(self, "isNgrokEnabled", &Value::Null)?.as_bool() != Some(true)
-                || ngrok::call(self, "isNgrokAuthtokenConfigured", &Value::Null)?.as_bool()
-                    != Some(true)
-            {
-                return Ok(());
-            }
-            let properties = store::call(self, "getServerProperties", args)?;
-            let port = properties
-                .as_array()
-                .and_then(|values| {
-                    values
-                        .iter()
-                        .find(|value| value["key"].as_str() == Some("server-port"))
-                })
-                .and_then(|property| property["value"].as_str()?.parse::<u16>().ok())
-                .unwrap_or(25565);
-            let result = ngrok::call(self, "startNgrok", &json!([id, port]))?;
-            if result["success"].as_bool() == Some(false) {
-                bail!(
-                    "{}",
-                    result["error"]
-                        .as_str()
-                        .unwrap_or("Couldn't start the public tunnel")
-                );
-            }
-            Ok(())
-        };
-        if let Err(error) = sharing() {
+        if let Err(error) = ngrok::start_automatic(self, id) {
             started["tunnelWarning"] =
                 json!(format!("The server started, but sharing failed: {error:#}"));
         }
@@ -178,6 +152,7 @@ impl App {
     }
 
     pub fn shutdown(self: &Arc<Self>) {
+        self.backups.shutdown();
         ngrok::shutdown(self);
         runtime::shutdown(self);
     }
@@ -216,6 +191,7 @@ impl App {
             | "openServerFolder"
             | "listServerFiles"
             | "readServerFile"
+            | "createServerFile"
             | "writeServerFile"
             | "deleteServerFile"
             | "renameServerFile"
@@ -279,18 +255,31 @@ impl App {
             }
             "pickExportPath" => {
                 let name = util::arg(args, 0)?;
+                #[cfg(feature = "desktop")]
                 let name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
+                #[cfg(feature = "desktop")]
                 let path = rfd::FileDialog::new()
                     .add_filter("ZIP archive", &["zip"])
                     .set_file_name(format!("{name}-export.zip"))
                     .save_file();
+                #[cfg(not(feature = "desktop"))]
+                let path = {
+                    let _ = name;
+                    Option::<PathBuf>::None
+                };
                 Ok(json!(path))
             }
             "pickJavaPath" => {
-                let dialog = rfd::FileDialog::new().set_title("Choose the Java executable");
-                #[cfg(windows)]
-                let dialog = dialog.add_filter("Programs", &["exe"]);
-                Ok(json!(dialog.pick_file()))
+                #[cfg(feature = "desktop")]
+                let path = {
+                    let dialog = rfd::FileDialog::new().set_title("Choose the Java executable");
+                    #[cfg(windows)]
+                    let dialog = dialog.add_filter("Programs", &["exe"]);
+                    dialog.pick_file()
+                };
+                #[cfg(not(feature = "desktop"))]
+                let path = Option::<PathBuf>::None;
+                Ok(json!(path))
             }
             _ => bail!("Unknown Catalyst operation: {action}"),
         }

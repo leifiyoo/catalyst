@@ -38,8 +38,25 @@ val compileLegacyApi = tasks.register<JavaCompile>("compileLegacyApi") {
     destinationDirectory.set(layout.buildDirectory.dir("classes/java/legacyApi"))
 }
 
+val regressionTest = sourceSets.create("regressionTest") {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+}
+
+configurations[regressionTest.implementationConfigurationName].extendsFrom(
+    configurations.implementation.get(),
+    configurations.compileOnly.get(),
+)
+
+val analyticsRegressionTests = tasks.register<JavaExec>("analyticsRegressionTests") {
+    classpath = regressionTest.runtimeClasspath
+    mainClass.set("dev.catalyst.analytics.data.AnalyticsDataTest")
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+}
+
 tasks.check {
     dependsOn(compileLegacyApi)
+    dependsOn(analyticsRegressionTests)
 }
 
 tasks.jar {

@@ -10,6 +10,8 @@ use std::{fmt::Write, fs, path::Path, sync::LazyLock};
 use regex::Regex;
 use serde_json::Value;
 
+use super::redact::blank_secrets;
+
 use crate::{App, util};
 
 /// Rounds of looking before the assistant has to answer with what it has.
@@ -136,7 +138,7 @@ fn listing(root: &Path, relative: &str) -> Result<String, String> {
 
 fn contents(root: &Path, relative: &str) -> Result<String, String> {
     let name = relative.rsplit('/').next().unwrap_or(relative);
-    if private(name) {
+    if relative.split('/').any(private) {
         return Err("this file may hold secrets".into());
     }
     let extension = name
@@ -161,7 +163,20 @@ fn contents(root: &Path, relative: &str) -> Result<String, String> {
     if bytes.contains(&0) {
         return Err("that isn't a text file".into());
     }
-    Ok(blank_secrets(&String::from_utf8_lossy(&bytes)))
+    let text = std::str::from_utf8(&bytes).map_err(|_| "that file is not UTF-8 text")?;
+    if matches!(extension.as_str(), "json" | "mcmeta")
+        && serde_json::from_str::<Value>(text).is_err()
+    {
+        return Err("this JSON file could not be parsed safely".into());
+    }
+    static YAML_INDIRECTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*\?(?:\s|$)|(?:^|[\s:{,\[])[&*][\w-]+(?:[\s,}\]]|$)")
+            .expect("valid YAML anchor, alias and explicit key pattern")
+    });
+    if matches!(extension.as_str(), "yml" | "yaml") && YAML_INDIRECTION.is_match(text) {
+        return Err("this YAML file uses keys or references that cannot be redacted safely".into());
+    }
+    Ok(blank_secrets(text))
 }
 
 /// Files that exist to hold secrets are never listed or read.
@@ -176,41 +191,35 @@ fn private(name: &str) -> bool {
             .any(|word| lower.contains(word))
 }
 
-/// Blanks the value of every setting whose name says it is a secret, in YAML,
-/// properties, TOML and JSON alike.
-pub(super) fn blank_secrets(text: &str) -> String {
-    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?im)^(\s*"?[\w.-]*(?:password|passwd|secret|token|api[-_]?key|apikey|private[-_]?key|license[-_]?key|webhook)[\w.-]*"?\s*[:=]\s*)(.+?)(,?)\s*$"#,
-        )
-        .expect("valid secret pattern")
-    });
-    SECRET
-        .replace_all(text, |caps: &regex::Captures| {
-            let value = caps[2].trim();
-            if value.is_empty() || matches!(value, "''" | "\"\"" | "{" | "[") {
-                caps[0].to_owned()
-            } else {
-                format!("{}\"{HIDDEN}\"{}", &caps[1], &caps[3])
-            }
-        })
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn secrets_are_blanked_and_plain_settings_stay() {
-        let text = "prefix: '&7[Shop]'\ndatabase:\n  password: hunter2\nrcon.password=abc\n\"api_key\": \"sk-1\",\nempty-password: ''\n";
-        let blanked = blank_secrets(text);
-        assert!(blanked.contains("prefix: '&7[Shop]'"));
-        assert!(!blanked.contains("hunter2"));
-        assert!(!blanked.contains("abc"));
-        assert!(!blanked.contains("sk-1"));
-        assert!(blanked.contains("\"api_key\": \"[hidden by Catalyst]\","));
-        assert!(blanked.contains("empty-password: ''"));
+    fn lookup_redacts_compact_config_and_omits_invalid_json() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"enabled":true,"password":"dummy-config-password"}"#,
+        )?;
+        let result = contents(root.path(), "config.json").unwrap();
+        assert!(result.contains(HIDDEN));
+        assert!(result.contains(r#""enabled":true"#));
+        assert!(!result.contains("dummy-config-password"));
+
+        fs::write(&path, r#"{"password":"incomplete"#)?;
+        assert!(contents(root.path(), "config.json").is_err());
+
+        let path = root.path().join("config.yml");
+        for text in [
+            "value: &reference dummy\npassword: *reference",
+            "? password\n: dummy",
+        ] {
+            fs::write(&path, text)?;
+            assert!(contents(root.path(), "config.yml").is_err());
+        }
+        Ok(())
     }
 
     #[test]

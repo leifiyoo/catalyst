@@ -33,19 +33,19 @@ impl Provider {
             Self::OpenAi => (
                 "openai",
                 "OpenAI",
-                "gpt-4o-mini",
+                "gpt-6.2-sol",
                 "https://api.openai.com/v1",
             ),
             Self::OpenRouter => (
                 "openrouter",
                 "OpenRouter",
-                "openai/gpt-4o-mini",
+                "openai/gpt-6.2-sol",
                 "https://openrouter.ai/api/v1",
             ),
             Self::Groq => (
                 "groq",
                 "Groq",
-                "llama-3.3-70b-versatile",
+                "openai/gpt-oss-120b",
                 "https://api.groq.com/openai/v1",
             ),
             Self::Custom => (
