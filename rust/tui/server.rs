@@ -510,10 +510,18 @@ impl Tui {
                     },
                 ));
             }
-            KeyCode::Char('C') => self.run("clearServerIcon", json!([id]), |t, r| {
-                t.report(r, "Icon removed");
-                t.refresh();
-            }),
+            KeyCode::Char('C') => {
+                self.modal = Some(Modal::confirm(
+                    "Remove icon",
+                    "Delete this server's icon?",
+                    move |t| {
+                        t.run("clearServerIcon", json!([id]), |t, r| {
+                            t.report(r, "Icon removed");
+                            t.refresh();
+                        });
+                    },
+                ));
+            }
             KeyCode::Char('D') => {
                 self.modal = Some(Modal::confirm(
                     "Delete server",
