@@ -39,6 +39,7 @@ public class AnalyticsDataTest {
             sessionsAcrossRestart(root, config);
             addressesExpire(root, config);
             countersFromSeveralThreads(root, config);
+            unchangedFilesAreNotRewritten(root, config);
         } finally {
             try (var paths = Files.walk(root)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -246,6 +247,24 @@ public class AnalyticsDataTest {
         JsonObject saved = player(readSnapshot(folder.resolve("analytics.json")));
         expect(saved.get("kills").getAsInt() == 80_000 && saved.get("commandsExecuted").getAsInt() == 80_000,
                 "Events from several threads should all be counted.");
+    }
+
+    private static void unchangedFilesAreNotRewritten(Path root, YamlConfiguration config) throws IOException {
+        Path folder = root.resolve("unchanged");
+        DataManager data = manager(folder, config);
+        data.recordJoin("test-player", "Test");
+        data.addTpsSample(20);
+        data.saveAll();
+        Path history = folder.resolve("tps_history.json");
+        Files.writeString(history, "marker");
+        data.recordChat("test-player");
+        data.saveAll();
+        expect(Files.readString(history).equals("marker"), "An unchanged history should not be written again.");
+        expect(Files.readString(folder.resolve("players.json")).contains("\"chatMessages\": 1"),
+                "Changed players should be written.");
+        data.addTpsSample(19);
+        data.saveAll();
+        expect(Files.readString(history).contains("19.0"), "A new sample should be written.");
     }
 
     private static void intervalsAndBrands() {

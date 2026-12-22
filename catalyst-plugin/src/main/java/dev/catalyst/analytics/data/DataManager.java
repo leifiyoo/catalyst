@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
@@ -76,6 +78,8 @@ public class DataManager {
 
     // --- Dirty flag for batched writes ---
     private final AtomicBoolean dirty = new AtomicBoolean(true);
+    /** A digest of each file as it was last written. Only used while saving. */
+    private final Map<String, byte[]> written = new HashMap<>();
 
     public DataManager(CatalystAnalyticsPlugin plugin) {
         this(new File(plugin.getDataFolder(), "data"), plugin::getConfig, plugin.getLogger());
@@ -675,20 +679,34 @@ public class DataManager {
         return geoCache.values().removeIf(geo -> !geolocation || geo.cachedAt <= oldest);
     }
 
-    /** Replaces the file in one step, so a crash or a full disk leaves the previous one intact. */
+    /**
+     * Replaces the file in one step, so a crash or a full disk leaves the previous one intact.
+     * Leaves a file alone that already has this content: one online player changes the playtime
+     * all the time, and that must not rewrite and sync every history as well.
+     */
     private <T> void saveJson(String filename, T data) throws IOException {
         Path file = dataFolder.toPath().resolve(filename);
+        byte[] json = gson.toJson(data).getBytes(StandardCharsets.UTF_8);
+        byte[] digest = digest(json);
+        if (Arrays.equals(digest, written.get(filename)) && Files.isRegularFile(file)) return;
         Path temporary = Files.createTempFile(file.getParent(), filename + "-", ".tmp");
         try {
-            try (FileOutputStream output = new FileOutputStream(temporary.toFile());
-                 Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
-                gson.toJson(data, writer);
-                writer.flush();
+            try (FileOutputStream output = new FileOutputStream(temporary.toFile())) {
+                output.write(json);
                 output.getFD().sync();
             }
             Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            written.put(filename, digest);
         } finally {
             Files.deleteIfExists(temporary);
+        }
+    }
+
+    private static byte[] digest(byte[] content) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(content);
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError("Every Java runtime has SHA-256", e);
         }
     }
 
