@@ -93,7 +93,7 @@ impl Admin {
     }
 
     pub(super) fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.file_operation() || self.restoring() {
+        if self.settings.file_operation() || self.files_mutating || self.backups.working() {
             return;
         }
         self.settings.file_operation = Some(FileOperation::ChooseExport);
