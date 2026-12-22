@@ -208,11 +208,17 @@ public class AnalyticsDataTest {
         player = reloaded.getPlayer("test-player");
         expect(player.online && player.joinCount == 1, "A reload should not count as a join.");
 
+        player.countedAt -= minute;
+        reloaded.endSessions();
+        expect(!player.online && player.totalPlayTimeSeconds == 180, "Ending sessions should count them.");
+        reloaded.resumeSession("test-player", "Test");
+        expect(player.online && player.joinCount == 1, "Reloading the settings should not count as a join.");
+
         config.set("tracking.track-playtime", false);
         player.countedAt -= minute;
         reloaded.updateOnlinePlaytimes();
         config.set("tracking.track-playtime", null);
-        expect(player.totalPlayTimeSeconds == 120, "Disabled playtime tracking should count nothing.");
+        expect(player.totalPlayTimeSeconds == 180, "Disabled playtime tracking should count nothing.");
     }
 
     private static void addressesExpire(Path root, YamlConfiguration config) {

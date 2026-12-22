@@ -169,8 +169,13 @@ public class DataManager {
 
     /** Ends open sessions and saves. The server disables plugins without sending quit events. */
     public void close() {
-        players.keySet().forEach(this::recordLeave);
+        endSessions();
         saveAll();
+    }
+
+    /** Counts the open sessions up to now and marks everyone as offline. */
+    public void endSessions() {
+        players.keySet().forEach(this::recordLeave);
     }
 
     /** Adds the time since the last count. The caller holds the player's lock. */
