@@ -5,8 +5,9 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::App;
@@ -192,6 +193,44 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Runs a helper program to its end and collects its output. A program that hangs is stopped
+/// after `timeout`, so the action waiting for it can't hang with it.
+pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
+    fn collect(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = collect(child.stdout.take());
+    let stderr = collect(child.stderr.take());
+    let until = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("The program didn't finish in time");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
 /// No server jar comes close to this. It only stops a broken download from filling the disk.
 const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -275,6 +314,36 @@ mod tests {
             assert_eq!(parse_df(table), Some(600 * 1024));
             assert_eq!(parse_df("no numbers here"), None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hanging_program_is_stopped() -> Result<()> {
+        let shell = |script: &str| {
+            let (program, flag) = if cfg!(windows) {
+                ("cmd", "/c")
+            } else {
+                ("sh", "-c")
+            };
+            let mut shell = command(program);
+            shell.args([flag, script]);
+            shell
+        };
+        let done = output(&mut shell("echo ready"), Duration::from_secs(30))?;
+        assert!(done.status.success());
+        assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "ready");
+        let mut hanging = if cfg!(windows) {
+            let mut ping = command("ping");
+            ping.args(["-n", "60", "127.0.0.1"]);
+            ping
+        } else {
+            let mut sleep = command("sleep");
+            sleep.arg("60");
+            sleep
+        };
+        let started = Instant::now();
+        assert!(output(&mut hanging, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(30));
         Ok(())
     }
 
