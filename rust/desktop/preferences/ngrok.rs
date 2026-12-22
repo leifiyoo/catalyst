@@ -103,6 +103,17 @@ impl Ngrok {
             self.started = true;
             self.request_enabled(None, window, cx);
             self.load_token(window, cx);
+            // The answer covers the agent for every server, so no server has to be named.
+            run(
+                self.app.clone(),
+                "getNgrokStatus",
+                json!([""]),
+                window,
+                cx,
+                |this, result, _, _| {
+                    this.installed |= result.is_ok_and(|status| status["installed"] == true);
+                },
+            );
         }
     }
 
