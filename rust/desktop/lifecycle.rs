@@ -44,15 +44,18 @@ impl Desktop {
                 server.guards(cx);
             }
         }
-        if self.next_backup <= Instant::now() {
-            self.next_backup = Instant::now() + Duration::from_secs(900);
+        // Due backups are looked for every minute, because intervals can be as short as 6 minutes.
+        if self.next_backup.is_some_and(|next| next <= Instant::now()) {
+            self.next_backup = None;
             run(
                 self.service.clone(),
                 "tickBackups",
                 json!([]),
                 w,
                 cx,
-                |_, _, _, _| {},
+                |this, _, _, _| {
+                    this.next_backup = Some(Instant::now() + Duration::from_secs(60));
+                },
             );
         }
     }

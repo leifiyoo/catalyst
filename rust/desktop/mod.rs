@@ -173,7 +173,8 @@ struct Desktop {
     registry_rev: u64,
     properties_rev: u64,
     status_rev: u64,
-    next_backup: Instant,
+    /// None while a check is running, which includes the backups it makes.
+    next_backup: Option<Instant>,
     _watches: Vec<Subscription>,
     _heartbeat: Task<()>,
 }
@@ -288,7 +289,7 @@ impl Desktop {
             registry_rev: 0,
             properties_rev: 0,
             status_rev: 0,
-            next_backup: Instant::now() + Duration::from_secs(900),
+            next_backup: Some(Instant::now() + Duration::from_secs(60)),
             _watches: watches,
             _heartbeat: heartbeat,
         }
