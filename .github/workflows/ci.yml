@@ -51,3 +51,13 @@ jobs:
           node --check npm/pack.mjs
           sh -n scripts/install.sh
           node --test npm/release.test.mjs
+
+      - name: Install the npm packages and start the app
+        run: |
+          mkdir -p binaries/linux-x64 npm-tarballs
+          cp target/release/catalyst-tui binaries/linux-x64/
+          version=$(target/release/catalyst-tui --version | cut -d ' ' -f 2)
+          node npm/pack.mjs "$version" binaries npm-out
+          for package in npm-out/*/; do npm pack "./$package" --pack-destination npm-tarballs; done
+          npm install --global --prefix "$RUNNER_TEMP/npm" ./npm-tarballs/*.tgz
+          test "$("$RUNNER_TEMP/npm/bin/catalyst" --version)" = "Catalyst $version"

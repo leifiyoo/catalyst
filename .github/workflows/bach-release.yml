@@ -2,7 +2,7 @@
 # written (bach.toml and Cargo.toml), builds
 # desktop and terminal apps, then publishes the installer, update feed and
 # terminal downloads together on GitHub. It also publishes catalyst-mc to
-# npm (needs the NPM_TOKEN secret).
+# npm. .github/workflows/README.md says how to set that up.
 #
 # Start it on GitHub under Actions > Release > Run workflow, or from a terminal:
 #
@@ -390,13 +390,19 @@ jobs:
           NPM_ONLY: ${{ inputs.npm_release_tag != '' }}
           LATEST: ${{ inputs.latest }}
         run: |
+          # Without a token npm signs in through trusted publishing, which it only
+          # offers for packages that already exist.
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            if [ "$NPM_ONLY" = true ]; then
-              echo "::error::Set the NPM_TOKEN secret before publishing to npm."
-              exit 1
+            found=$(curl -s -o /dev/null -w '%{http_code}' https://registry.npmjs.org/catalyst-mc || true)
+            if [ "$found" = 404 ]; then
+              message="The first npm release needs the NPM_TOKEN secret. See .github/workflows/README.md."
+              if [ "$NPM_ONLY" = true ]; then
+                echo "::error::$message"
+                exit 1
+              fi
+              echo "::warning::catalyst-mc wasn't published to npm. $message"
+              exit 0
             fi
-            echo "::warning::NPM_TOKEN isn't set, so catalyst-mc wasn't published to npm."
-            exit 0
           fi
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Enter a release tag like v2.1.0."
