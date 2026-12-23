@@ -5,9 +5,9 @@
 [![Release](https://img.shields.io/github/v/release/leifiyoo/catalyst?style=flat&colorA=000000&colorB=000000)](https://github.com/leifiyoo/catalyst/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-000000?style=flat&colorA=000000&colorB=000000)](LICENSE)
 
-Create, run, and manage Minecraft servers from one Windows desktop app.
+Create, run, and manage Minecraft servers from one desktop app on Windows and macOS.
 
-[Download for Windows](https://github.com/leifiyoo/catalyst/releases/latest)
+[Download for Windows](https://github.com/leifiyoo/catalyst/releases/latest) · [Download for macOS](https://github.com/leifiyoo/catalyst/releases/latest)
 
 ## How it works
 
@@ -17,7 +17,9 @@ Create, run, and manage Minecraft servers from one Windows desktop app.
 
 ## Install
 
-Run `Catalyst-Setup-<version>.exe` from [GitHub Releases](https://github.com/leifiyoo/catalyst/releases/latest). Automatic updates are enabled by default and install only while Catalyst is closed. To check now, open **Settings → About → Check for updates**.
+On Windows, run `Catalyst-Setup-<version>.exe` from [GitHub Releases](https://github.com/leifiyoo/catalyst/releases/latest). Automatic updates are enabled by default and install only while Catalyst is closed. To check now, open **Settings → About → Check for updates**.
+
+On macOS, download `Catalyst-Setup-<version>.dmg` from [GitHub Releases](https://github.com/leifiyoo/catalyst/releases/latest), open the disk image, and double-click **Install Catalyst**. The same file runs on Apple silicon and Intel. The first launch may need **Open Anyway** in **System Settings → Privacy & Security**, because the build is not notarized by Apple. Automatic updates are enabled by default and install only while Catalyst is closed. Settings and servers live in `~/Library/Application Support/Catalyst`.
 
 Upgrading from Electron? Close the old app first. Catalyst reads its existing servers, backups, and settings in place from `%APPDATA%\Catalyst` and still supports server export ZIPs.
 
@@ -51,7 +53,7 @@ cargo build --locked --release --no-default-features --bin catalyst-tui
 
 It runs on Linux (including WSL), macOS, and Windows. The data folder is `~/.config/catalyst` on Linux; pass `--data-dir <folder>` to use another one. Quit from the app to save worlds and stop managed servers before closing the terminal. On Linux and macOS, hangup and termination signals also initiate graceful shutdown. Run it inside `tmux` or `screen` to keep it open after you disconnect.
 
-Building for Linux needs a C compiler and `pkg-config`. TLS uses rustls, so OpenSSL isn't required. The GPUI desktop app stays Windows-first.
+Building for Linux needs a C compiler and `pkg-config`. TLS uses rustls, so OpenSSL isn't required. The GPUI desktop app runs on Windows and macOS.
 
 ## Development
 
@@ -74,10 +76,18 @@ Install [Bach Installer 0.11.5](https://github.com/usebach/bach-installer/releas
 cargo build --locked --release
 New-Item -ItemType Directory -Force dist/native | Out-Null
 Copy-Item target/release/catalyst.exe, build/catalyst.bach-managed, LICENSE dist/native/
-bach build --strict
+bach build --strict --platform windows
 ```
 
-The [Release workflow](.github/workflows/bach-release.yml) builds and checks the installer and all five terminal targets (Linux and macOS x64/arm64, Windows x64) before publishing the installer, update feed and terminal downloads together. It publishes to npm without a stored token once `node npm/setup.mjs` has connected the packages, and skips npm with a warning before that. To build and package 2.1.0 without pushing a release commit or publishing, run `gh workflow run bach-release.yml -f version=2.1.0 -f dry_run=true` on a branch containing the updated workflow.
+On a Mac:
+
+```shell
+cargo build --locked --release
+bash scripts/package-macos-app.sh 2.2.0 target/release/catalyst darwin-arm64 dist/macos
+bach build --strict --platform macos
+```
+
+The [Release workflow](.github/workflows/bach-release.yml) builds and checks the Windows installer, the macOS Bach installer, and all five terminal targets (Linux and macOS x64/arm64, Windows x64) before publishing the installers, update feed and terminal downloads together. It publishes to npm without a stored token once `node npm/setup.mjs` has connected the packages, and skips npm with a warning before that. To build and package 2.1.0 without pushing a release commit or publishing, run `gh workflow run bach-release.yml -f version=2.1.0 -f dry_run=true` on a branch containing the updated workflow.
 
 Draft releases include the npm tarballs as release assets. After publishing the draft on GitHub, run `gh workflow run bach-release.yml -f npm_release_tag=v2.1.0` to publish those packages without rebuilding or pushing a tag. Stable releases use the npm `latest` dist-tag by default. Pass `-f latest=false` for an older release to use `backport`. Prereleases use `next`.
 

@@ -7,7 +7,7 @@ Catalyst is a native Rust desktop manager for Minecraft servers. The desktop use
 - `cargo run --locked` starts the app. Add `-- --data-dir <scratch-folder>` to keep development and testing away from live servers and settings.
 - `cargo run --locked --no-default-features --bin catalyst-tui -- --data-dir <scratch-folder>` starts the terminal app. On Linux or WSL use `--no-default-features` for every cargo command.
 - `cargo test --locked`, `cargo fmt --all -- --check`, and `cargo clippy --locked --all-targets -- -D warnings` are the CI checks.
-- `cargo build --locked --release` builds the Windows executable. Copy it to `dist/native/` before `bach build` to create the installer. See the [README](README.md) for the release flow.
+- `cargo build --locked --release` builds the desktop executable. On Windows, copy it to `dist/native/` before `bach build --platform windows`. On macOS, `scripts/package-macos-app.sh` wraps the release binary in `Catalyst.app`, then `bach build --platform macos` writes `Catalyst-Setup-<version>.dmg`. See the [README](README.md) for the release flow.
 
 ## Layout
 

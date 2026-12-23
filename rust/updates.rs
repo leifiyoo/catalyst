@@ -84,6 +84,16 @@ fn bach_helper() -> Option<PathBuf> {
             return helper.is_file().then_some(helper);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        let helper = PathBuf::from(home).join(
+            "Library/Application Support/Bach/uninstallers/Catalyst/Uninstall Catalyst.app/Contents/MacOS/bach-setup",
+        );
+        if helper.is_file() {
+            return Some(helper);
+        }
+    }
     None
 }
 

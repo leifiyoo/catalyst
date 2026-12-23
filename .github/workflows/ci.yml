@@ -56,6 +56,7 @@ jobs:
           node --check npm/pack.mjs
           node --check npm/setup.mjs
           sh -n scripts/install.sh
+          bash -n scripts/package-macos-app.sh
           node --test npm/release.test.mjs
 
       - name: Install the npm packages and start the app
@@ -67,6 +68,36 @@ jobs:
           for package in npm-out/@catalystmc/*/ npm-out/catalyst-mc/; do npm pack "./$package" --pack-destination npm-tarballs; done
           npm install --global --prefix "$RUNNER_TEMP/npm" ./npm-tarballs/*.tgz
           test "$("$RUNNER_TEMP/npm/bin/catalyst" --version)" = "Catalyst $version"
+
+  macos-desktop:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Install Bach Installer
+        uses: usebach/bach-installer@63f0f9bcfbc5cda62a34b39088251d444c5a9ffe # v0.11.5
+        with:
+          version: '0.11.5'
+
+      - name: Build and package the desktop app
+        run: |
+          cargo build --locked --release
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1 | tr -d '\r')
+          bash scripts/package-macos-app.sh "$version" target/release/catalyst darwin-arm64 dist/macos
+          bach build bach.toml --platform macos --strict
+          test -f "dist/Catalyst-Setup-$version.dmg"
+          bach verify "dist/Catalyst-Setup-$version.dmg"
 
   plugin:
     runs-on: ubuntu-latest
