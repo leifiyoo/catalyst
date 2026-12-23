@@ -308,6 +308,8 @@ jobs:
         env:
           VERSION: ${{ needs.release.outputs.version }}
         run: |
+          # Artifact download drops the executable bit, so restore it before lipo and packaging.
+          chmod +x binaries/darwin-arm64/catalyst binaries/darwin-x64/catalyst
           test -x binaries/darwin-arm64/catalyst
           test -x binaries/darwin-x64/catalyst
           lipo -create binaries/darwin-arm64/catalyst binaries/darwin-x64/catalyst -output catalyst-universal
