@@ -13,7 +13,7 @@ if [ "$#" -ne 4 ]; then
   exit 1
 fi
 
-version=$1
+version=${1%$'\r'}
 binary=$2
 platform=$3
 outdir=$4

@@ -93,7 +93,7 @@ jobs:
       - name: Build and package the desktop app
         run: |
           cargo build --locked --release
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1 | tr -d '\r')
           bash scripts/package-macos-app.sh "$version" target/release/catalyst darwin-arm64 dist/macos
           bach build bach.toml --platform macos --strict
           test -f "dist/Catalyst-Setup-$version.dmg"
