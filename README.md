@@ -5,15 +5,9 @@
 [![Release](https://img.shields.io/github/v/release/leifiyoo/catalyst?style=flat&colorA=000000&colorB=000000)](https://github.com/leifiyoo/catalyst/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-000000?style=flat&colorA=000000&colorB=000000)](LICENSE)
 
-Create, run, and manage Minecraft servers locally with a native Rust desktop app for Windows and macOS, or a terminal app for Linux, macOS and Windows.
+Create, run, and manage Minecraft servers from one desktop app on Windows and macOS.
 
-[Website](https://catalyst.leifiyo.dev) · [Download for Windows](https://catalyst.leifiyo.dev/download?platform=windows) · [Download for macOS](https://catalyst.leifiyo.dev/download?platform=macos) · [All releases](https://github.com/leifiyoo/catalyst/releases/latest)
-
-| Platform | Native desktop | Terminal |
-| --- | --- | --- |
-| Windows (x64) | [Installer (.exe)](https://catalyst.leifiyo.dev/download?platform=windows) | [ZIP](https://github.com/leifiyoo/catalyst/releases/latest/download/catalyst-win32-x64.zip) |
-| macOS (Apple silicon & Intel) | [Universal installer (.dmg)](https://catalyst.leifiyo.dev/download?platform=macos) | [ARM64](https://github.com/leifiyoo/catalyst/releases/latest/download/catalyst-darwin-arm64.tar.gz) · [x64](https://github.com/leifiyoo/catalyst/releases/latest/download/catalyst-darwin-x64.tar.gz) |
-| Linux (x64 & ARM64) | — | [x64](https://github.com/leifiyoo/catalyst/releases/latest/download/catalyst-linux-x64.tar.gz) · [ARM64](https://github.com/leifiyoo/catalyst/releases/latest/download/catalyst-linux-arm64.tar.gz) |
+[Download for Windows](https://github.com/leifiyoo/catalyst/releases/latest) · [Download for macOS](https://github.com/leifiyoo/catalyst/releases/latest)
 
 ## How it works
 
@@ -33,7 +27,7 @@ Upgrading from Electron? Close the old app first. Catalyst reads its existing se
 
 `catalyst-tui` is a full-screen terminal app for managing servers, using the live console, editing properties and files, managing the whitelist and bans, backing up worlds, installing Modrinth plugins and mods, viewing analytics, sharing via ngrok, and using the AI assistant. It does not require a desktop session and can be used over SSH. Press `?` for keyboard shortcuts; the mouse wheel scrolls and tabs are clickable.
 
-Install the terminal app with npm:
+Once a terminal release is published, install it with npm:
 
 ```shell
 npm install -g catalyst-mc
@@ -63,7 +57,7 @@ Building for Linux needs a C compiler and `pkg-config`. TLS uses rustls, so Open
 
 ## Development
 
-Install [Rust](https://rustup.rs/). On Windows, install Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, and CMake. On macOS, install the Xcode command line tools. On Linux, build the terminal app with `--no-default-features`. The repository pins Rust 1.100.1. You don't need Node.js.
+Install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++**, the Windows SDK, and CMake. The repository pins Rust 1.100.1. You don't need Node.js.
 
 ```shell
 cargo run --locked -- --data-dir scratch-catalyst-data
