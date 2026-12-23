@@ -12,6 +12,7 @@ const launcher = new URL("catalyst-mc/bin/catalyst.js", import.meta.url);
 const pack = new URL("pack.mjs", import.meta.url);
 const license = new URL("../LICENSE", import.meta.url);
 const installer = new URL("../scripts/install.sh", import.meta.url);
+const packager = new URL("../scripts/package-macos-app.sh", import.meta.url);
 const version = "2.1.0";
 const platforms = ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64"];
 
@@ -143,4 +144,17 @@ test("installer probes the staged binary before replacing an install", {
   assert.equal(success.status, 0, success.stderr);
   assert.match(success.stdout, /Installed Catalyst 2\.1\.0/);
   assert.deepEqual(fs.readdirSync(installDir), ["catalyst"]);
+});
+
+test("macOS packager builds Catalyst.app and a disk image", {
+  skip: process.platform !== "darwin",
+}, (t) => {
+  const root = scratch(t);
+  const binary = path.join(root, "catalyst");
+  fs.writeFileSync(binary, "#!/bin/sh\necho \"Catalyst 2.1.0\"\n", { mode: 0o755 });
+  const out = path.join(root, "out");
+  execFileSync("bash", [fs.realpathSync(packager), "2.1.0", binary, "darwin-arm64", out]);
+  const dmg = path.join(out, "Catalyst-2.1.0-darwin-arm64.dmg");
+  assert.equal(fs.existsSync(dmg), true);
+  assert.ok(fs.statSync(dmg).size > 0);
 });
