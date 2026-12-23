@@ -85,12 +85,19 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Install Bach Installer
+        uses: usebach/bach-installer@63f0f9bcfbc5cda62a34b39088251d444c5a9ffe # v0.11.5
+        with:
+          version: '0.11.5'
+
       - name: Build and package the desktop app
         run: |
           cargo build --locked --release
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          bash scripts/package-macos-app.sh "$version" target/release/catalyst darwin-arm64 dist
-          test -f "dist/Catalyst-$version-darwin-arm64.dmg"
+          bash scripts/package-macos-app.sh "$version" target/release/catalyst darwin-arm64 dist/macos
+          bach build bach.toml --platform macos --strict
+          test -f "dist/Catalyst-Setup-$version.dmg"
+          bach verify "dist/Catalyst-Setup-$version.dmg"
 
   plugin:
     runs-on: ubuntu-latest

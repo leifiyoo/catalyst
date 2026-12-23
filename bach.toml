@@ -1,5 +1,6 @@
 #:schema https://raw.githubusercontent.com/usebach/bach-installer/v0.11.5/schema/bach.schema.json
-# Stage the Windows release files in dist/native, then run `bach build`.
+# Stage the Windows release files in dist/native, then run `bach build --platform windows`.
+# Stage Catalyst.app in dist/macos, then run `bach build --platform macos`.
 # Config reference: https://usebach.app/docs/reference/config/overview
 
 [app]
@@ -34,3 +35,12 @@ open_button = true
 # Offered as "Also delete my data" when uninstalling. Same folder the NSIS uninstaller removed.
 data = ['%APPDATA%\Catalyst']
 data_description = "Your servers, backups and settings."
+
+[macos]
+# Stage Catalyst.app in dist/macos, then run `bach build --platform macos`.
+source = "dist/macos"
+executable = "Catalyst.app"
+icon = "dist/macos/Catalyst.icns"
+minimum_version = "12.0"
+executables = ["Catalyst.app/Contents/MacOS/*"]
+data = ["~/Library/Application Support/Catalyst"]

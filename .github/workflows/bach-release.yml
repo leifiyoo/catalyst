@@ -117,7 +117,7 @@ jobs:
           config: bach.toml
           app-version: ${{ steps.version.outputs.version }}
           notes: ${{ inputs.notes }}
-          args: --strict
+          args: --strict --platform windows
 
       - name: Verify the installer and feed
         shell: bash
@@ -246,7 +246,7 @@ jobs:
         with:
           name: versioned-manifests
 
-      - name: Build and package Catalyst.app
+      - name: Build the desktop executable
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -255,18 +255,105 @@ jobs:
         run: |
           rustup target add "$TARGET"
           cargo build --locked --release --target "$TARGET"
-          bash scripts/package-macos-app.sh "$VERSION" "target/$TARGET/release/catalyst" "$PLATFORM" out
+          mkdir -p "out/$PLATFORM"
+          cp "target/$TARGET/release/catalyst" "out/$PLATFORM/"
+          test "$("out/$PLATFORM/catalyst" --version)" = "Catalyst $VERSION"
 
-      - name: Keep the disk image
+      - name: Keep the executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-macos-${{ matrix.platform }}
           path: out
           if-no-files-found: error
 
+  installer-macos:
+    name: Build and verify the macOS installer
+    needs: [release, desktop-macos]
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Apply the installer version
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: versioned-manifests
+
+      - name: Collect the macOS desktop executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-macos-*
+          path: binaries
+          merge-multiple: true
+
+      - name: Collect the Windows installer feed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-${{ needs.release.outputs.version }}
+          path: installer
+
+      - name: Install Bach Installer
+        uses: usebach/bach-installer@63f0f9bcfbc5cda62a34b39088251d444c5a9ffe # v0.11.5
+        with:
+          version: '0.11.5'
+
+      - name: Package a universal Catalyst.app
+        shell: bash
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          test -x binaries/darwin-arm64/catalyst
+          test -x binaries/darwin-x64/catalyst
+          lipo -create binaries/darwin-arm64/catalyst binaries/darwin-x64/catalyst -output catalyst-universal
+          chmod +x catalyst-universal
+          lipo catalyst-universal -verify_arch arm64
+          lipo catalyst-universal -verify_arch x86_64
+          bash scripts/package-macos-app.sh "$VERSION" catalyst-universal darwin-universal dist/macos
+
+      - name: Build the installer and update feed
+        id: bach
+        uses: usebach/bach-installer@63f0f9bcfbc5cda62a34b39088251d444c5a9ffe # v0.11.5
+        with:
+          version: local
+          config: bach.toml
+          app-version: ${{ needs.release.outputs.version }}
+          args: --strict --platform macos --feed-from installer/latest.json
+
+      - name: Verify the installer and feed
+        shell: bash
+        env:
+          SETUP: ${{ steps.bach.outputs.setup-macos }}
+          FEED: ${{ steps.bach.outputs.feed }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          bach verify "$SETUP"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$(basename "$SETUP")"
+          hash=$(shasum -a 256 "$SETUP")
+          if ! jq -e --arg version "$VERSION" --arg url "$url" \
+              --arg sha256 "${hash%% *}" --argjson size "$(stat -f %z "$SETUP")" \
+              '.version == $version and .arch.macos.url == $url and .arch.macos.sha256 == $sha256 and .arch.macos.size == $size' "$FEED"; then
+            echo "::error::The update feed does not match the macOS installer or release URL."
+            exit 1
+          fi
+          mkdir -p release-installer
+          cp "$SETUP" "$FEED" release-installer/
+
+      - name: Keep the verified installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-macos-${{ needs.release.outputs.version }}
+          path: release-installer
+          if-no-files-found: error
+
   publish-release:
     name: Package the terminal app and publish the GitHub release
-    needs: [release, terminal, desktop-macos]
+    needs: [release, terminal, installer-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -285,13 +372,6 @@ jobs:
           path: binaries
           merge-multiple: true
 
-      - name: Collect the macOS desktop apps
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: desktop-macos-*
-          path: desktop-macos
-          merge-multiple: true
-
       - name: Pack the downloads
         shell: bash
         run: |
@@ -308,13 +388,6 @@ jobs:
               tar -czf "downloads/catalyst-$platform.tar.gz" -C "$stage" catalyst LICENSE
             fi
           done
-          shopt -s nullglob
-          dmgs=(desktop-macos/*.dmg)
-          if [ "${#dmgs[@]}" -ne 2 ]; then
-            echo "::error::Expected macOS desktop disk images for darwin-arm64 and darwin-x64."
-            exit 1
-          fi
-          cp desktop-macos/*.dmg downloads/
           cp scripts/install.sh downloads/install.sh
           (cd downloads && sha256sum -- * > SHA256SUMS)
           cat downloads/SHA256SUMS
@@ -347,12 +420,19 @@ jobs:
         with:
           name: versioned-manifests
 
-      - name: Collect the installer and feed
+      - name: Collect the Windows installer
         if: ${{ !inputs.dry_run }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: installer-${{ needs.release.outputs.version }}
-          path: installer
+          path: installer-windows
+
+      - name: Collect the macOS installer and merged feed
+        if: ${{ !inputs.dry_run }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-macos-${{ needs.release.outputs.version }}
+          path: installer-macos
 
       - name: Commit the release
         if: ${{ !inputs.dry_run }}
@@ -403,7 +483,7 @@ jobs:
           if [ "$DRAFT" = true ]; then flags+=(--draft); fi
           if [ "$PRERELEASE" = false ] && [ "$DRAFT" = false ]; then flags+=("--latest=$LATEST"); fi
           if [ -n "$NOTES" ]; then flags+=(--notes "$NOTES"); else flags+=(--generate-notes); fi
-          gh release create "v$VERSION" installer/* downloads/* npm-tarballs/*.tgz "${flags[@]}"
+          gh release create "v$VERSION" installer-windows/*.exe installer-macos/* downloads/* npm-tarballs/*.tgz "${flags[@]}"
 
       - name: Take the tag back if publishing failed
         if: ${{ failure() && steps.push.outcome == 'success' }}

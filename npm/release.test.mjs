@@ -146,7 +146,7 @@ test("installer probes the staged binary before replacing an install", {
   assert.deepEqual(fs.readdirSync(installDir), ["catalyst"]);
 });
 
-test("macOS packager builds Catalyst.app and a disk image", {
+test("macOS packager builds Catalyst.app for the Bach installer", {
   skip: process.platform !== "darwin",
 }, (t) => {
   const root = scratch(t);
@@ -154,7 +154,8 @@ test("macOS packager builds Catalyst.app and a disk image", {
   fs.writeFileSync(binary, "#!/bin/sh\necho \"Catalyst 2.1.0\"\n", { mode: 0o755 });
   const out = path.join(root, "out");
   execFileSync("bash", [fs.realpathSync(packager), "2.1.0", binary, "darwin-arm64", out]);
-  const dmg = path.join(out, "Catalyst-2.1.0-darwin-arm64.dmg");
-  assert.equal(fs.existsSync(dmg), true);
-  assert.ok(fs.statSync(dmg).size > 0);
+  const app = path.join(out, "Catalyst.app", "Contents", "MacOS", "catalyst");
+  assert.equal(fs.existsSync(app), true);
+  assert.equal(fs.existsSync(path.join(out, "Catalyst.icns")), true);
+  assert.equal(execFileSync(app, ["--version"], { encoding: "utf8" }).trim(), "Catalyst 2.1.0");
 });

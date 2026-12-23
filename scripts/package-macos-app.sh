@@ -1,15 +1,15 @@
 #!/bin/bash
-# Builds Catalyst.app and a drag-to-Applications disk image for one Mac architecture.
+# Wraps a Catalyst release binary in Catalyst.app for Bach's macOS installer.
 #
-#   scripts/package-macos-app.sh <version> <binary> <darwin-arm64|darwin-x64> <outdir>
+#   scripts/package-macos-app.sh <version> <binary> <darwin-arm64|darwin-x64|darwin-universal> <outdir>
 #
-# Writes <outdir>/Catalyst-<version>-<platform>.dmg. The app is ad-hoc signed so Apple
-# silicon will launch it; it is not notarized.
+# Writes <outdir>/Catalyst.app and <outdir>/Catalyst.icns. The app is ad-hoc signed
+# so Apple silicon will launch it; it is not notarized.
 
 set -euo pipefail
 
 if [ "$#" -ne 4 ]; then
-  echo "Usage: scripts/package-macos-app.sh <version> <binary> <darwin-arm64|darwin-x64> <outdir>" >&2
+  echo "Usage: scripts/package-macos-app.sh <version> <binary> <darwin-arm64|darwin-x64|darwin-universal> <outdir>" >&2
   exit 1
 fi
 
@@ -19,7 +19,7 @@ platform=$3
 outdir=$4
 
 case "$platform" in
-  darwin-arm64 | darwin-x64) ;;
+  darwin-arm64 | darwin-x64 | darwin-universal) ;;
   *)
     echo "Catalyst has no macOS desktop build for $platform." >&2
     exit 1
@@ -104,13 +104,8 @@ if [ "$reported" != "Catalyst $version" ]; then
   exit 1
 fi
 
-stage="$work/dmg"
-mkdir -p "$stage"
-cp -R "$app" "$stage/Catalyst.app"
-ln -s /Applications "$stage/Applications"
-
 mkdir -p "$outdir"
-dmg="$outdir/Catalyst-$version-$platform.dmg"
-rm -f "$dmg"
-hdiutil create -volname "Catalyst" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
-echo "Wrote $dmg"
+rm -rf "$outdir/Catalyst.app"
+cp -R "$app" "$outdir/Catalyst.app"
+cp "$app/Contents/Resources/Catalyst.icns" "$outdir/Catalyst.icns"
+echo "Wrote $outdir/Catalyst.app"
