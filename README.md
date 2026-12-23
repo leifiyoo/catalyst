@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/leifiyoo/catalyst?style=flat&colorA=000000&colorB=000000)](https://github.com/leifiyoo/catalyst/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-000000?style=flat&colorA=000000&colorB=000000)](LICENSE)
 
-Create, run, and manage Minecraft servers from one desktop app on Windows and macOS.
+Create, run, and manage Minecraft servers from one desktop app on Windows, macOS and Linux.
 
 [Download for Windows](https://github.com/leifiyoo/catalyst/releases/latest) · [Download for macOS](https://github.com/leifiyoo/catalyst/releases/latest)
 
